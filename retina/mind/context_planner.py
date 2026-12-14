@@ -187,3 +187,26 @@ class ContextPlanner:
                 raise ContextPlannerError("response is missing shoppers")
             result.update(current)
         return result
+
+
+class FallbackContextPlanner:
+    """Use Groq for a batch only when Gemini cannot return a valid plan."""
+
+    def __init__(self, primary=None, fallback=None):
+        self.primary = primary or ContextPlanner("gemini")
+        self.fallback = fallback or ContextPlanner("groq")
+        self.provider = self.primary.provider
+        self.model = self.primary.model
+        self.models = {self.primary.provider: self.primary.model,
+                       self.fallback.provider: self.fallback.model}
+
+    def plan(self, shoppers):
+        try:
+            return self.primary.plan(shoppers)
+        except ContextPlannerError as primary_error:
+            try:
+                return self.fallback.plan(shoppers)
+            except ContextPlannerError as fallback_error:
+                raise ContextPlannerError(
+                    f"Gemini and Groq planning failed ({primary_error}; {fallback_error})"
+                ) from fallback_error

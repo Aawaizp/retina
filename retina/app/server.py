@@ -221,6 +221,26 @@ def days_done(folder):
         return len({line.split(",", 1)[0] for line in f})
 
 
+def brain_usage(folder):
+    """Count paid receipts by the brain that actually supplied their lists."""
+    path = Path(folder) / "business" / "baskets.csv"
+    counts = Counter()
+    if path.is_file():
+        with path.open(encoding="utf-8-sig", newline="") as handle:
+            for row in csv.DictReader(handle):
+                provider = (row.get("list_provider") or "").lower()
+                source = (row.get("list_planned_by") or "").lower()
+                if provider in ("gemini", "groq", "student", "rules"):
+                    counts[provider] += 1
+                elif "student" in source:
+                    counts["student"] += 1
+                elif "llm" in source:
+                    counts["other"] += 1  # older exports did not record the provider
+                else:
+                    counts["rules"] += 1
+    return {name: counts[name] for name in ("gemini", "groq", "student", "rules", "other")}
+
+
 def run_dir(name):
     folder = (live_root() / name).resolve()
     if folder.parent != live_root().resolve() or not folder.is_dir():      # no paths outside data/live
@@ -293,7 +313,8 @@ def runs():
     for folder in sorted(p for p in root.glob("*") if p.is_dir()) if root.exists() else []:
         files = sorted(f for f in folder.iterdir() if f.name in RUN_FILES)
         biz = [folder / "business" / f for f in BUSINESS_FILES if (folder / "business" / f).exists()]
-        out.append({"name": folder.name, "days_done": days_done(folder), "files": [f.name for f in files],
+        out.append({"name": folder.name, "days_done": days_done(folder), "brain_usage": brain_usage(folder),
+                    "files": [f.name for f in files],
                     "sizes": {f.name: f.stat().st_size for f in files},
                     "business": [f.name for f in biz], "business_sizes": {f.name: f.stat().st_size for f in biz},
                     "updated": datetime.fromtimestamp(max((f.stat().st_mtime for f in files), default=0)).isoformat(
@@ -583,6 +604,8 @@ def download_zip(name: str):
                 f"Dataset integrity: {integrity}", "",
                 "Shopping list source:",
                 *(f"  {source}: {count:,}" for source, count in sources.most_common()),
+                "", "Paid basket list provider:",
+                *(f"  {provider}: {count:,}" for provider, count in brain_usage(folder).items()),
                 "", "These records describe simulated purchases.",
             ]
             z.writestr(f"{name}/RUN_SUMMARY.txt", "\n".join(summary) + "\n")

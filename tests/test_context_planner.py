@@ -1,8 +1,10 @@
 import json
+from types import SimpleNamespace
 
 import pytest
 
-from retina.mind.context_planner import ContextPlanner, ContextPlannerError
+from retina.mind.context_planner import ContextPlanner, ContextPlannerError, FallbackContextPlanner
+from retina.mind.mind import Mind
 
 
 def answer(identifier):
@@ -50,6 +52,43 @@ def test_provider_failure_does_not_silently_fall_back():
     with pytest.raises(ContextPlannerError):
         ContextPlanner("gemini", chat=broken).plan([{"id": "npc-1"}])
     assert calls == ["gemini"]
+
+
+def test_groq_fallback_records_the_provider_that_actually_planned():
+    calls = []
+
+    def chat(messages, **kwargs):
+        calls.append(kwargs["provider"])
+        if kwargs["provider"] == "gemini":
+            raise RuntimeError("unavailable")
+        return json.dumps([answer(row["id"]) for row in json.loads(messages[1]["content"])])
+
+    planner = FallbackContextPlanner(
+        ContextPlanner("gemini", chat=chat), ContextPlanner("groq", chat=chat))
+    result = planner.plan([{"id": 1}])
+    assert calls == ["gemini", "groq"]
+    assert result["1"]["provider"] == "groq"
+    assert result["1"]["model"] == planner.models["groq"]
+
+
+def test_local_list_is_used_only_after_both_cloud_planners_fail():
+    def broken(*args, **kwargs):
+        raise RuntimeError("unavailable")
+
+    planner = FallbackContextPlanner(
+        ContextPlanner("gemini", chat=broken), ContextPlanner("groq", chat=broken))
+    with pytest.raises(ContextPlannerError, match="Gemini and Groq"):
+        planner.plan([{"id": 1}])
+
+
+def test_hybrid_mind_accepts_only_the_fallback_planners_real_model():
+    planner = FallbackContextPlanner()
+    mind = SimpleNamespace(_hybrid_planner=planner,
+                           _hybrid_config={"provider": "gemini", "cloud_model": planner.model})
+    assert Mind._hybrid_context_provider_valid(
+        mind, {"provider": "groq", "model": planner.models["groq"]})
+    assert not Mind._hybrid_context_provider_valid(
+        mind, {"provider": "groq", "model": "invented-model"})
 
 
 def test_long_context_notes_are_compacted_without_rejecting_the_shopper():

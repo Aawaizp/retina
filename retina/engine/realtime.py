@@ -155,7 +155,7 @@ def _simulate_day_realtime(day, store, shoppers, params, prices_g, regular, prom
     for s in visitors:
         heapq.heappush(clock, (arrive[s], next(order), "enter", s))
     agents, free = {}, np.zeros(settings["checkout_lanes"])    # minute each lane is free again
-    rows, misses, effects, trips, chunks, not_sold, list_by = [], [], [], [], {}, [], []
+    rows, misses, effects, trips, chunks, not_sold, list_by, list_providers = [], [], [], [], {}, [], [], []
     unit_audits = []
     waiting = {}
     wake = threading.Event() if hybrid is not None else None
@@ -313,10 +313,8 @@ def _simulate_day_realtime(day, store, shoppers, params, prices_g, regular, prom
                                           "trip_brain": a["trip_brain"],
                                           "shopper_name": shopper_name,
                                           "shopping_list": _shopping_list(trip),
-                                          "planner_provider": (getattr(mind, "_hybrid_config", {}).get("provider")
-                                                               if llm_list else None),
-                                          "planner_model": (getattr(mind, "_hybrid_config", {}).get("cloud_model")
-                                                            if llm_list else None),
+                                          "planner_provider": trip.get("list_provider") if llm_list else None,
+                                          "planner_model": trip.get("list_model") if llm_list else None,
                                           "requirements": a["requirements"].public(store),
                                           "path": [[round(float(arrive[s]), 2),
                                                     round(float(floor.entrance[0]), 1),
@@ -326,8 +324,8 @@ def _simulate_day_realtime(day, store, shoppers, params, prices_g, regular, prom
                                                     "brain": ("llm_plan" if llm_list else
                                                               "student_fallback" if a["list_brain"] == "student"
                                                               else "store_fallback"),
-                                                    "provider": getattr(mind, "_hybrid_config", {}).get("provider") if llm_list else None,
-                                                    "model": getattr(mind, "_hybrid_config", {}).get("cloud_model") if llm_list else None,
+                                                    "provider": trip.get("list_provider") if llm_list else None,
+                                                    "model": trip.get("list_model") if llm_list else None,
                                                     "shopper_name": shopper_name,
                                                     "shopping_list": _shopping_list(trip)})
             if hybrid is None:
@@ -500,6 +498,8 @@ def _simulate_day_realtime(day, store, shoppers, params, prices_g, regular, prom
                           len(info["requirements"].essential_products), info["requirements"].bought_count(basket)])
             not_sold.append(info["not_sold"])
             list_by.append(info.get("list_by"))
+            list_providers.append(info.get("list_provider") if info.get("list_by") == "LLM shopping plan"
+                                  else "student" if "student" in str(info.get("list_by")) else "rules")
             unit_audits.append(info["unit_audit"])
             if recording:
                 chunk = a["chunk"]
@@ -539,6 +539,7 @@ def _simulate_day_realtime(day, store, shoppers, params, prices_g, regular, prom
         trips["not_sold_aisles"] = ["; ".join(x) for x in not_sold]
     if any(list_by):
         trips["list_planned_by"] = [b or "store rule" for b in list_by]
+        trips["list_provider"] = list_providers
     if plan_only:
         for field in ("planned_units", "planned_units_filled", "units_lost_budget",
                       "units_lost_stockout", "units_lost_shelf_choice", "units_lost_unvisited"):

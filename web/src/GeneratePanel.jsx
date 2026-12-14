@@ -93,6 +93,7 @@ export default function GeneratePanel({ onJob }) {
   const progress = job?.days_wanted ? Math.min(100, 100 * job.days_done / job.days_wanted) : 0;
   const latest = datasets.find((run) => run.name === "retina_supercenter_dataset") || datasets[0];
   const history = datasets.filter((run) => run !== latest);
+  const usage = latest?.brain_usage;
 
   return (
     <main className="mx-auto w-full max-w-6xl px-2 pb-12 sm:px-5">
@@ -155,6 +156,11 @@ export default function GeneratePanel({ onJob }) {
               <>
                 <h2 className="mt-3 text-xl font-semibold">{latest.days_done}-day dataset ready</h2>
                 <p className="mt-2 text-sm text-slate-300">Receipts, product sales, inventory, and a run summary.</p>
+                {usage && <p className="mt-3 text-sm text-slate-200" aria-label="Paid basket list providers">
+                  Shopping lists: Gemini {usage.gemini || 0} · Groq {usage.groq || 0} ·
+                  {" "}Student {usage.student || 0} · Rules {usage.rules || 0}
+                  {usage.other > 0 && <> · Older LLM {usage.other}</>}
+                </p>}
                 <a className="btn mt-4 inline-flex bg-white px-4 py-2 font-semibold text-slate-950"
                   href={url("runs/" + latest.name + "/zip")}>Download ZIP</a>
               </>

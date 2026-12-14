@@ -241,13 +241,13 @@ class Mind:
         ``local_model`` and ``local`` are accepted for older callers, but are not
         used. A local generative model never blocks the store or decides at shelves.
         """
-        from retina.mind.context_planner import ContextPlanner
+        from retina.mind.context_planner import ContextPlanner, FallbackContextPlanner
 
         if self.mode != "student":
             raise ValueError("LLM trip planning requires a student run")
         if provider not in ("groq", "gemini"):
             raise ValueError("trip planner provider must be groq or gemini")
-        planner = planner or ContextPlanner(provider)
+        planner = planner or (FallbackContextPlanner() if provider == "gemini" else ContextPlanner(provider))
         if getattr(planner, "provider", None) != provider:
             raise ValueError("trip planner provider does not match configuration")
         cloud_model = getattr(planner, "model", None)
@@ -391,8 +391,7 @@ class Mind:
 
     def _saved_hybrid_context_is_usable(self, context, planner_input, trip):
         if (not isinstance(context, dict)
-                or context.get("provider") != self._hybrid_config["provider"]
-                or context.get("model") != self._hybrid_config["cloud_model"]
+                or not self._hybrid_context_provider_valid(context)
                 or not isinstance(context.get("shopping_list"), list)):
             return False
         try:
@@ -401,8 +400,14 @@ class Mind:
         except (KeyError, TypeError, ValueError):
             return False
 
+    def _hybrid_context_provider_valid(self, context):
+        models = getattr(self._hybrid_planner, "models", None) or {
+            self._hybrid_config["provider"]: self._hybrid_config["cloud_model"]}
+        provider = context.get("provider")
+        return isinstance(provider, str) and provider in models and context.get("model") == models[provider]
+
     def _save_prepared_hybrid_trip(self, shopper, trip):
-        fields = ("plan", "planned", "list_by", "intent_candidates", "browse_candidates", "llm_plan",
+        fields = ("plan", "planned", "list_by", "list_provider", "list_model", "intent_candidates", "browse_candidates", "llm_plan",
                   "mission", "requirements")
         self._hybrid_prepared_trips[int(shopper)] = {key: trip[key] for key in fields if key in trip}
 
@@ -453,8 +458,7 @@ class Mind:
             try:
                 if not isinstance(context, dict):
                     raise ValueError("planner returned an invalid shopper context")
-                if (context.get("provider") != self._hybrid_config["provider"]
-                        or context.get("model") != self._hybrid_config["cloud_model"]):
+                if not self._hybrid_context_provider_valid(context):
                     raise ValueError("planner provider does not match this run")
                 if shopper not in self._hybrid_entered:
                     self._install_llm_list(shopper, pending["day"], trip, context)
@@ -472,10 +476,11 @@ class Mind:
         if rejected:
             return {"kind": "fallback", "shoppers": len(rejected),
                     "reason": "some Gemini or Groq lists were unavailable or invalid"}
+        providers = {context["provider"] for context in contexts.values()}
         return {"kind": "ready", "shoppers": len(pending["shopper_ids"]),
                 "fallback_shoppers": len(self._hybrid_fallback_used),
-                "plan_provider": self._hybrid_config["provider"],
-                "model": self._hybrid_config["cloud_model"]}
+                "plan_provider": next(iter(providers)) if len(providers) == 1 else "mixed",
+                "model": next(iter(contexts.values()))["model"] if len(providers) == 1 else None}
 
     @staticmethod
     def _planner_candidate(item):
@@ -533,6 +538,7 @@ class Mind:
             shopping_list.append({"product": product, "name": candidate["name"],
                                   "quantity": quantity, "reason": reason})
         trip.update(plan=plan, planned=len(plan), list_by="LLM shopping plan",
+                    list_provider=context["provider"], list_model=context["model"],
                     intent_candidates=intent_candidates, llm_plan=shopping_list)
 
     def _fallback_hybrid_list(self, shopper, day, ctx, trip):

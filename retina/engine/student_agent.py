@@ -423,6 +423,7 @@ class NPCAgent:
         info = {"mission": self.trip["mission"], "routes": self.routes, "budget": self.budget,
                 "spent": self.spent, "planned": self.trip["planned"], "minds": self.minds,
                 "not_sold": self.trip.get("not_sold", []), "list_by": self.trip.get("list_by"),
+                "list_provider": self.trip.get("list_provider"),
                 "requirements": self.requirements, "unit_audit": audit}
         return self.basket, self.misses, self.effects, walk, info
 

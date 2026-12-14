@@ -270,6 +270,9 @@ def build(run_dir, sim, say=print):
     if "list_planned_by" in t:                                   # student runs: who wrote the shopping list
         baskets["list_planned_by"] = baskets["transaction_id"].map(
             t.set_index("trip_id")["list_planned_by"]).fillna("store rule")
+    if "list_provider" in t:
+        baskets["list_provider"] = baskets["transaction_id"].map(
+            t.set_index("trip_id")["list_provider"]).fillna("student")
     baskets["sample_weight"] = sample_weight
     baskets["population_scope"] = population_scope(sample_weight)
     baskets["data_label"] = "SIMULATED"
@@ -466,6 +469,7 @@ COLUMNS = {
     "minutes_in_store": "time in the store", "checkout_wait_min": "waiting time at the till",
     "trip_type": "top_up / routine / stock_up", "lines": "different products on the receipt",
     "list_planned_by": "who prepared the shopping list: cloud LLM, local student fallback, or store fallback",
+    "list_provider": "cloud provider that planned the list (gemini or groq), or student for local fallback",
     "units": "units on the receipt", "lines_on_promotion": "receipt lines on promotion",
     "units_sold": "units sold by simulated NPCs", "transactions": "paid simulated NPC receipts, not expanded store transactions",
     "avg_unit_price": "average price paid; blank if no units sold",
