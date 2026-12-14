@@ -11,6 +11,6 @@
       "onAutoForward": "notify"
     }
   },
-  "postCreateCommand": "python -m pip install -r requirements.txt && python -m pip install -e . && cd web && npm ci && npm run build",
+  "postCreateCommand": "bash .devcontainer/setup.sh",
   "postStartCommand": "bash .devcontainer/start.sh"
 }
