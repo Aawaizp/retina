@@ -465,7 +465,7 @@ COLUMNS = {
     "decided_by": "who chose the product: student model (the thinking NPC), autopilot, LLM, or a store rule",
     "minutes_in_store": "time in the store", "checkout_wait_min": "waiting time at the till",
     "trip_type": "top_up / routine / stock_up", "lines": "different products on the receipt",
-    "list_planned_by": "who wrote the shopping list: list student (the NPC brain) or a store rule (student runs only)",
+    "list_planned_by": "who prepared the shopping list: cloud LLM, local student fallback, or store fallback",
     "units": "units on the receipt", "lines_on_promotion": "receipt lines on promotion",
     "units_sold": "units sold by simulated NPCs", "transactions": "paid simulated NPC receipts, not expanded store transactions",
     "avg_unit_price": "average price paid; blank if no units sold",
@@ -527,10 +527,17 @@ def card(tables, store_name, run_dir, sim, row_counts=None):
     days = len(k)
     first, last = (k["date"].min(), k["date"].max()) if days else ("-", "-")
     mind = getattr(getattr(sim, "mind", None), "mode", None) or ("student" if run_dir.name.endswith("_student") else "fast")
+    if run_dir.name.endswith("_hybrid") or getattr(getattr(sim, "mind", None), "_hybrid_config", None):
+        mind = "hybrid"
     has_checkout_student = getattr(getattr(sim, "mind", None), "ender", None) is not None
     has_browse_student = getattr(getattr(sim, "mind", None), "lister", None) is not None
     who = {"student": "customers used RETINA's local student models for goals and shelf choices, with a "
                       "rule fallback where a model could not answer; no LLM was called during the live trip",
+           "hybrid": "a cloud LLM creates short product lists from synthetic shopper needs, the selected store's "
+                     "catalog and prices; the local student model handles live aisle movement and shelf choices "
+                     "without per-shelf LLM calls; store mechanics enforce walking, stock, budget and checkout; "
+                     "if cloud planning fails, a local student or store fallback list keeps the run moving; "
+                     "this capped synthetic sample is not a record of actual store traffic",
            "mix": "a panel of customers decided with the student / an LLM; the rest with the statistical engine",
            "fast": "every customer was simulated by the statistical engine (habits calibrated on public data)"}
     net = k["net_sales"].sum() if days else 0
@@ -563,7 +570,8 @@ def card(tables, store_name, run_dir, sim, row_counts=None):
         store_note,
         f"- Period: {first} to {last} ({days} days). Net sales ${net:,.0f}, "
         f"{int(k['transactions'].sum()) if days else 0:,} receipts.",
-        f"- Random seed: {sim.seed}. Replaying it also requires the same store inputs, models and code version.",
+        (f"- Random seed: {sim.seed}. Model responses and timing can vary even with the same seed." if mind == "hybrid"
+         else f"- Random seed: {sim.seed}. Replaying it also requires the same store inputs, models and code version."),
         f"- Shopper sample weight: {1 / float(sim.traffic_settings.get('npc_scale', 1.0)):g} expected shoppers per NPC. "
         "Raw receipt rows are individual simulated NPC trips; estimated_store_* columns expand aggregate totals. "
         "They do not create additional independent transactions.",
@@ -588,9 +596,9 @@ def card(tables, store_name, run_dir, sim, row_counts=None):
         "- Shopper habits are calibrated on public statistics (Instacart 2017 aggregates: non-commercial use).",
         *(["- Early checkout choices use a local model trained on online order lengths. Physical store "
            "departures were not observed; the in-store probability scale is ESTIMATED."]
-          if has_checkout_student else []),
+          if has_checkout_student and mind != "hybrid" else []),
         *(["- Unplanned browse stops rescore visible, previously unselected products with the list student. "
            "The chance of stopping to browse is ESTIMATED; physical browsing was not observed."]
-          if has_browse_student else []),
+          if has_browse_student and mind != "hybrid" else []),
         "- No payments, returns or online orders are simulated.",
         "- inventory_daily has a row only when a product's stock moved; on other days it was unchanged.", ""])

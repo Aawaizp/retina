@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import GeneratePanel from "./GeneratePanel.jsx";
+import ShopperTimeline from "./ShopperTimeline.jsx";
 import { clock, money, TRIP } from "./lib/day.js";
 import { url } from "./lib/json.js";
 import { LiveDay } from "./lib/live.js";
@@ -35,8 +36,12 @@ function StoreClock({ minute, closed = false, compact = false }) {
 export default function Studio() {
   const box = useRef(null);
   const store = useRef(null);
+  const capture = useRef(null);
+  const captureRequested = useRef(false);
+  const [recordingUrl, setRecordingUrl] = useState(null);
   const S = useRef({ day: null, now: 0, followed: null, source: null, clockOrigin: null,
-                     clockStart: 0, clockRate: 5, ended: false, endAt: 1440 });
+                     clockStart: 0, clockRate: 5, playbackRate: 5, playbackPaused: false,
+                     ended: false, endAt: 1440, planSeconds: null });
   const [day, setDay] = useState(null);
   const [view, setView] = useState({ now: 0, inStore: 0, queue: 0, k: EMPTY, rows: [], feed: [] });
   const [followed, setFollowed] = useState(null);
@@ -44,6 +49,7 @@ export default function Studio() {
   const [job, setJob] = useState(null);
   const [control, setControl] = useState({ rate: 5, paused: false });
   const [theater, setTheater] = useState(false);
+  const [watching, setWatching] = useState(false);
   const [walkMode, setWalkMode] = useState(false);
 
   useEffect(() => {
@@ -61,12 +67,14 @@ export default function Studio() {
   function startLive(s) {
     clearInterval(S.current.poll);
     store.current?.clearNpcs();
-    Object.assign(S.current, { day: null, now: 0, followed: null, clockOrigin: null, ended: false });
+    Object.assign(S.current, { day: null, now: 0, followed: null, clockOrigin: null,
+      clockStart: 0, playbackRate: s.request?.clock_rate || 5, playbackPaused: false,
+      ended: false, planSeconds: null });
     setDay(null);
     setFollowed(null);
     setWalkMode(false);
     setView({ now: 0, inStore: 0, queue: 0, k: EMPTY, rows: [], feed: [] });
-    S.current.source = { kind: "live", run: s.run, started: s.started, offset: 0, running: true, layout: null };
+    S.current.source = { kind: "live", run: s.run, started: s.started, offset: 0, running: s.running, layout: null, queued: [], days: s.days_wanted };
     setControl({ rate: s.request?.clock_rate || 5, paused: false });
     setStatus("opening the store...");
     const poll = async () => {
@@ -74,44 +82,79 @@ export default function Studio() {
       if (src?.kind !== "live" || src.busy) return;
       src.busy = true;
       try {
+        if (!box.current?.clientWidth || !box.current?.clientHeight) return;
         if (!src.layout) {
-          const r = await fetch(url(`runs/${src.run}/layout`));
+          const r = await fetch(url(`runs/${src.run}/layout`), { cache: "no-store" });
           if (!r.ok) return;
           src.layout = (await r.json()).layout;
+          if (S.current.source !== src) return;
           if (!src.layout) return;                         // the store is still opening
           store.current?.dispose();
           store.current = new Store3D(box.current, src.layout, { autoFocus: true,
             onPick: (tr) => { S.current.followed = tr; setFollowed(tr); } });
           setWalkMode(false);
         }
-        const { offset, events } = await fetch(url(`runs/${src.run}/stream?offset=${src.offset}`)).then((r) => r.json());
+        const response = await fetch(url(`runs/${src.run}/stream?offset=${src.offset}`), { cache: "no-store" });
+        if (!response.ok) return;
+        const { offset, events } = await response.json();
+        if (S.current.source !== src) return;
         src.offset = offset;
-        for (const e of events) {
+        src.queued.push(...events);
+        while (src.queued.length) {
+          const e = src.queued[0];
+          // Finish showing the current day before replacing its shoppers.
+          if (e.k === "day" && S.current.ended &&
+              (S.current.now < S.current.endAt || S.current.playbackPaused)) break;
+          src.queued.shift();
           if (e.k === "day") {
             const d = new LiveDay(src.layout, e.date, e.t);
             store.current.clearNpcs();
             Object.assign(S.current, { day: d, now: e.t, followed: null, ended: false,
-              clockOrigin: e.wall_started_at ? e.wall_started_at * 1000 : Date.now(),
-              clockStart: e.t, clockRate: e.clock_rate || 5, endAt: 1440 });
+              clockOrigin: e.wall_started_at ? e.wall_started_at * 1000 : null,
+              clockStart: e.t, clockRate: e.clock_rate ?? 5, endAt: 1440, planSeconds: null });
             setFollowed(null);
             setDay(d);
             src.dayNo = e.day + 1;
+          } else if (e.k === "manifest_ready") {
+            const seconds = Number(e.day_setup_seconds);
+            S.current.planSeconds = Number.isFinite(seconds) ? seconds : null;
+            S.current.day?.add(e);
+          } else if (e.k === "clock_start") {
+            Object.assign(S.current, { clockOrigin: e.wall_started_at ? e.wall_started_at * 1000 : Date.now(),
+              clockStart: e.t, clockRate: e.paused ? 0 : (e.clock_rate ?? control.rate) });
           } else if (e.k === "day_end") {
-            Object.assign(S.current, { ended: true, endAt: e.t, now: e.t,
+            Object.assign(S.current, { ended: true, endAt: e.t,
               clockStart: e.t, clockOrigin: Date.now(), clockRate: 0 });
           } else S.current.day?.add(e);
         }
-        const clockState = await fetch(url(`runs/${src.run}/clock`)).then((r) => r.json());
-        if (!S.current.ended && clockState.day === (src.dayNo ?? 1) - 1 && clockState.minute != null) {
+        const clockState = await fetch(url(`runs/${src.run}/clock`), { cache: "no-store" }).then((r) => r.json());
+        if (S.current.source !== src) return;
+        if (src.running && S.current.day && !S.current.ended && clockState.day === src.dayNo - 1 && clockState.minute != null) {
           Object.assign(S.current, {
             clockOrigin: clockState.wall_at * 1000, clockStart: clockState.minute,
-            clockRate: clockState.paused ? 0 : clockState.rate,
+            clockRate: clockState.paused ? 0 : clockState.rate, lastRate: clockState.rate,
           });
-          setControl((old) => old.rate === clockState.rate && old.paused === clockState.paused
-            ? old : { rate: clockState.rate, paused: clockState.paused });
+          if (!S.current.pendingControl || (S.current.pendingControl.rate === clockState.rate &&
+              S.current.pendingControl.paused === clockState.paused)) {
+            S.current.pendingControl = null;
+            Object.assign(S.current, { playbackRate: clockState.rate, playbackPaused: clockState.paused });
+            setControl((old) => old.rate === clockState.rate && old.paused === clockState.paused
+              ? old : { rate: clockState.rate, paused: clockState.paused });
+          }
         }
-        if (events.length) setStatus(`LIVE: day ${src.dayNo} - the NPCs are shopping now`);
-        else if (!src.running) {
+        const progressEvent = [...events].reverse().find((event) => event.k === "manifest_progress");
+        if (progressEvent && !events.some((event) => event.k === "manifest_ready") &&
+            !events.some((event) => event.k === "manifest_fallback")) setStatus(`LLM is planning day ${src.dayNo} shopping lists · ${progressEvent.elapsed_seconds}s`);
+        else if (events.some((event) => event.k === "manifest_start") && events.some((event) => event.k === "clock_start") &&
+            !events.some((event) => event.k === "manifest_ready") && !events.some((event) => event.k === "manifest_fallback")) setStatus(`Store is live · shoppers keep moving while the LLM finishes today's lists`);
+        else if (events.some((event) => event.k === "manifest_start") &&
+            !events.some((event) => event.k === "manifest_ready") && !events.some((event) => event.k === "manifest_fallback")) setStatus(`LLM is preparing day ${src.dayNo} shopping lists…`);
+        else if (events.some((event) => event.k === "manifest_fallback")) setStatus(`LLM unavailable · shoppers continue on local lists`);
+        else if (events.some((event) => event.k === "manifest_failed")) setStatus(`LLM plan unavailable · shoppers continue on local lists`);
+        else if (events.some((event) => event.k === "manifest_ready") && !events.some((event) => event.k === "clock_start")) setStatus(`Day ${src.dayNo} plans ready in ${S.current.planSeconds?.toFixed(1) ?? "—"}s · arrivals follow store traffic`);
+        else if (S.current.planSeconds != null) setStatus(`LIVE: day ${src.dayNo} · plan ready in ${S.current.planSeconds.toFixed(1)}s`);
+        else if (events.length) setStatus(`LIVE: day ${src.dayNo} - the NPCs are shopping now`);
+        else if (!src.running && !src.queued.length) {
           setStatus("live run finished");
           clearInterval(S.current.poll);
         }
@@ -127,27 +170,42 @@ export default function Studio() {
 
   async function setClockControl(next) {
     setControl(next);
-    Object.assign(S.current, { clockStart: S.current.now, clockOrigin: Date.now(),
-      clockRate: next.paused ? 0 : next.rate });
+    Object.assign(S.current, { playbackRate: next.rate, playbackPaused: next.paused });
+    // Once generation is complete, the browser can still be showing its buffered
+    // shopper routes. Its playback controls must keep working without a server job.
+    if (!job?.running) return;
+    S.current.pendingControl = next;
+    const preparing = status.startsWith("Preparing day") || status.includes("plans ready");
+    Object.assign(S.current, { clockStart: S.current.now, clockOrigin: preparing ? null : Date.now(),
+      clockRate: preparing || next.paused ? 0 : next.rate });
     try {
       const r = await fetch(url("runs/current/control"), {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(next),
       });
       if (!r.ok) throw new Error("Clock control could not be changed");
     } catch (err) {
+      S.current.pendingControl = null;
       setStatus(err.message);
     }
   }
 
-  function onJob(s) {
+  function onJob(s, watch = false) {
     setJob(s);
+    setWatching(watch);
     const src = S.current.source;
-    if (s.run && s.request?.wait_for_view && s.realtime) {
+    if (watch && s.run && s.request?.wait_for_view && s.realtime) {
       if (src?.kind !== "live" || src.started !== s.started) {
         startLive(s);
         if (s.running) setTheater(true);
       }
       S.current.source.running = s.running;
+    } else if (!watch && src?.kind === "live") {
+      clearInterval(S.current.poll);
+      S.current.source = null;
+      store.current?.clearNpcs();
+      S.current.day = null;
+      setDay(null);
+      setTheater(false);
     }
   }
 
@@ -163,16 +221,42 @@ export default function Studio() {
 
   // ---- the animation loop
   useEffect(() => {
-    let raf, lastUi = 0;
+    let raf, lastUi = 0, previousFrame = null;
     const tick = (t) => {
+      const seconds = previousFrame === null ? 0 : Math.min(0.05, (t - previousFrame) / 1000);
+      previousFrame = t;
       const st = S.current;
       if (st.day && store.current) {
-        if (st.clockOrigin) {
-          const elapsed = Math.max(0, (Date.now() - st.clockOrigin) / 1000);
-          st.now = Math.min(st.ended ? st.endAt : 1440,
-            st.clockStart + Math.min(elapsed, 2.5) * st.clockRate);
+        if (captureRequested.current) {
+          captureRequested.current = false;
+          recordPlayback(st.source.days);
         }
-        const r = store.current.update(st.day, st.now, st.followed, st.clockRate);
+        const recording = capture.current;
+        let walking = false;
+        if (st.clockOrigin) {
+          // Only play time confirmed by the server. A later stream packet can
+          // contain the route for a shopper who just reached the next shelf.
+          const target = st.ended ? st.endAt : st.clockStart;
+          const active = st.day.T.filter((trip) => trip.start <= st.now && st.now < trip.end);
+          const walkRate = st.playbackRate || 5;
+          const animatedRate = walkRate <= 1 ? 0.6 : walkRate <= 5 ? 2.5 : 8;
+          const nextArrival = st.day.T.find((trip) => trip.start > st.now)?.start ?? Infinity;
+          if (!st.playbackPaused && (st.ended || st.clockRate > 0)) {
+            if (active.length) {
+              const knownThrough = Math.min(...active.map((trip) => trip.path.at(-1)[0]));
+              const next = Math.min(target, knownThrough, nextArrival, st.now + seconds * animatedRate);
+              walking = next > st.now ? animatedRate : 0;
+              st.now = Math.max(st.now, next);
+            } else {
+              st.now = Math.max(st.now, Math.min(target, nextArrival));
+            }
+          }
+        }
+        const r = store.current.update(st.day, st.now, st.followed, walking || 0);
+        if (recording && st.ended && st.now >= st.endAt && st.source.dayNo >= recording.days) {
+          capture.current = null;
+          recording.recorder.stop();
+        }
         if (t - lastUi > 120) {                         // the side panels: a few times a second
           lastUi = t;
           const d = st.day, i = d.idxAt(st.now), k = i > 0 ? d.cum[i - 1] : EMPTY;
@@ -188,14 +272,35 @@ export default function Studio() {
 
   const D = day?.D;
   const k = view.k;
+  function recordPlayback(days) {
+    const canvas = box.current?.querySelector("canvas");
+    if (!canvas?.captureStream || capture.current) return;
+    const stream = canvas.captureStream(30);
+    const recorder = new MediaRecorder(stream);
+    const chunks = [];
+    recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
+    recorder.onstop = () => {
+      stream.getTracks().forEach((track) => track.stop());
+      const file = URL.createObjectURL(new Blob(chunks, { type: recorder.mimeType }));
+      setRecordingUrl(file);
+    };
+    capture.current = { recorder, days: days || 1 };
+    recorder.start(1000);
+  }
+  const visibleShoppers = day?.T.filter((trip) => trip.start <= view.now) ?? [];
+  function followShopper(trip) {
+    S.current.followed = trip;
+    setFollowed(trip);
+  }
 
   return (
     <div className="min-h-screen">
       <section id="generate" className={theater ? "hidden" : "mx-auto max-w-7xl px-4 pb-4 pt-10"}>
-        <GeneratePanel onJob={onJob} onStarted={() => setTheater(true)} />
+        <GeneratePanel onJob={onJob} />
       </section>
 
-      <section id="store-floor" className={theater ? "live-stage" : "mx-auto max-w-7xl px-4 pb-12 pt-8"}>
+      <section id="store-floor" className={theater ? "live-stage" : day || watching
+        ? "mx-auto max-w-7xl px-4 pb-12 pt-8" : "hidden"}>
         {!theater && <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
           <div>
             <p className="eyebrow">LIVE STORE</p>
@@ -224,12 +329,12 @@ export default function Studio() {
                 </div>
               </div>
             )}
-            {day && !theater && <div className="store-clock-embedded"><StoreClock minute={view.now} closed={S.current.ended} compact /></div>}
+            {day && !theater && <div className="store-clock-embedded"><StoreClock minute={view.now} closed={S.current.ended && view.now >= S.current.endAt} compact /></div>}
           </div>
           {!theater && day && <div className="card flex flex-wrap items-center gap-3 py-3">
             <span className="inline-flex items-center gap-2 rounded-full bg-emerald-50 px-3 py-1 text-xs font-bold text-emerald-700"><i className="h-2 w-2 rounded-full bg-emerald-500" />LIVE STORE</span>
             <span className="text-xs muted">{view.drawn ?? 0} shown · {view.inStore} shopping</span>
-            {job?.running && <div className="flex w-full flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
+            {(job?.running || view.now < S.current.endAt || S.current.source?.queued.length > 0) && <div className="flex w-full flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
               <button className="btn border border-slate-300 bg-white text-slate-700" onClick={() => setClockControl({ ...control, paused: !control.paused })}>
                 {control.paused ? "Resume" : "Pause"}
               </button>
@@ -237,7 +342,7 @@ export default function Studio() {
               <select className="input w-auto" value={control.rate} onChange={(e) => setClockControl({ ...control, rate: Number(e.target.value) })}>
                 <option value={1}>Slow · watch walking</option><option value={5}>Normal · balanced</option><option value={20}>Fast · finish data sooner</option>
               </select>
-              <span className="ml-auto text-xs muted">1 shopper = about 10 expected visitors in aggregate estimates</span>
+              <span className="ml-auto text-xs muted">{job?.request?.hybrid ? "NPC arrivals follow store traffic · 1 NPC represents about 10 visitors" : "1 shopper = about 10 expected visitors in aggregate estimates"}</span>
             </div>}
             <div className="store-view-controls">
               <button className={`btn store-view-button ${walkMode ? "store-view-button-active" : ""}`} onClick={walkInside} aria-pressed={walkMode}>Walk inside</button>
@@ -255,30 +360,10 @@ export default function Studio() {
               </div>
             </details>
           </div>}
-          {!theater && followed && (
-            <div className="card space-y-2">
-              <div className="flex items-baseline gap-2">
-                <h2 className="font-semibold">Shopper {followed.shopper}</h2>
-                <span className="text-sm muted">{TRIP[followed.mission] || "trip"} · {followed.minutes} min in store{followed.total ? ` · paid ${money(followed.total)}` : ""}</span>
-                <button onClick={() => { S.current.followed = null; setFollowed(null); }} className="btn ml-auto border border-slate-300 text-xs">Stop following</button>
-              </div>
-              {followed.requirements && <div className="rounded-xl bg-slate-50 px-3 py-2 text-sm text-slate-700">
-                <span className="font-semibold">NPC brain: {followed.listBrain === "student" ? "local student model" : "shopping rules"}</span>
-                <div className="mt-1">Requirements · household of {followed.requirements.household_size} · target {followed.requirements.target_items} items
-                {followed.requirements.budget != null && ` · ${money(followed.requirements.budget)} budget`}
-                </div>
-                {followed.requirements.essentials.length > 0 && <div className="mt-1 text-slate-600">
-                  Needs now: {followed.requirements.essentials.join(", ")}
-                  {followed.essentialItems != null && ` · bought ${followed.essentialItemsBought}/${followed.essentialItems}`}
-                </div>}
-              </div>}
-              <ul className="max-h-48 space-y-1 overflow-auto text-sm">
-                {followed.events.filter((e) => !["VIEW_PRODUCT", "MOVE_TO_DEPARTMENT"].includes(e.event)).map((e, i) => (
-                  <li key={i} className={e.t > view.now ? "opacity-35" : ""}><span className="mr-2 tabular-nums muted">{clock(e.t)}</span>{day.describe(e)}</li>
-                ))}
-              </ul>
-            </div>
-          )}
+          {!theater && followed && <div className="card">
+            <ShopperTimeline trip={followed} now={view.now} day={day}
+              onClose={() => { S.current.followed = null; setFollowed(null); }} />
+          </div>}
         </section>
 
         {!theater && (day ? <aside className="space-y-3">
@@ -340,27 +425,52 @@ export default function Studio() {
           <div className="live-stage-shade" aria-hidden="true" />
           <header className="live-stage-top">
             <div className="flex min-w-0 items-center gap-3"><span className="grid h-9 w-9 flex-none place-items-center rounded-xl bg-emerald-200 text-lg font-black text-emerald-950">R</span><div className="min-w-0"><p className="text-sm font-black tracking-[.15em] text-white">RETINA <span className="text-emerald-300">LIVE</span></p><p className="truncate text-xs text-slate-300">{D?.date || "Opening the store"} · {job?.days_done ?? 0} of {job?.days_wanted ?? 1} days complete</p></div></div>
-            <div className="live-stage-clock"><StoreClock minute={view.now || S.current.clockStart || 0} closed={S.current.ended} /></div>
+            <div className="live-stage-clock"><StoreClock minute={view.now || S.current.clockStart || 0} closed={S.current.ended && view.now >= S.current.endAt} /></div>
             <div className="flex flex-wrap items-center justify-end gap-2">
-              {job?.running && <><button className="live-stage-control" onClick={() => setClockControl({ ...control, paused: !control.paused })}>{control.paused ? "Resume" : "Pause"}</button><select aria-label="Clock speed" className="live-stage-control" value={control.rate} onChange={(e) => setClockControl({ ...control, rate: Number(e.target.value) })}><option value={1}>Slow · watch walks</option><option value={5}>Normal</option><option value={20}>Fast · finish sooner</option></select></>}
+              {day && (job?.running || view.now < S.current.endAt || S.current.source?.queued.length > 0) && <><button className="live-stage-control" onClick={() => setClockControl({ ...control, paused: !control.paused })}>{control.paused ? "Resume" : "Pause"}</button><select aria-label="Clock speed" className="live-stage-control" value={control.rate} onChange={(e) => setClockControl({ ...control, rate: Number(e.target.value) })}><option value={1}>Slow · watch walks</option><option value={5}>Normal</option><option value={20}>Fast · finish sooner</option></select></>}
               {day && <><button className={`live-stage-control ${walkMode ? "live-stage-control-active" : ""}`} onClick={walkInside} aria-pressed={walkMode}>Walk inside</button><button className="live-stage-control" onClick={fitStore}>Fit store</button></>}
-              {job && !job.running && job.exit_code === 0 && <><a className="live-stage-download" href={url(`runs/${job.run}/zip`)}>Download ZIP ↓</a><a className="live-stage-control" href={url(`runs/${job.run}/business/VALIDATION.md`)}>Validation report</a></>}
+              {job && !job.running && job.exit_code === 0 && <><a className="live-stage-download" href={url(`runs/${job.run}/zip`)}>Download ZIP ↓</a></>}
+              {recordingUrl && <a className="live-stage-download" href={recordingUrl} download="retina-fast-playback.webm">Save recording</a>}
+              {capture.current && <button className="live-stage-control" onClick={() => {
+                const recording = capture.current;
+                if (!recording) return;
+                capture.current = null;
+                recording.recorder.stop();
+              }}>Finish recording</button>}
+              {job?.exit_code === 0 && <button className="live-stage-control" onClick={() => {
+                if (capture.current || captureRequested.current) return;
+                if (recordingUrl) URL.revokeObjectURL(recordingUrl);
+                setRecordingUrl(null);
+                captureRequested.current = true;
+                startLive(job);
+              }}>Record replay</button>}
               <button className="live-stage-control" onClick={() => setTheater(false)}>Back to setup ✕</button>
             </div>
           </header>
           <div className="live-stage-left">
-            <div className="live-stage-badge"><span className="live-pulse" /> {job?.running ? "SHOPPERS IN STORE" : "STORE RUN COMPLETE"}</div>
-            <div className="live-stage-statrow"><span><b>{view.inStore}</b> inside</span><span><b>{view.queue}</b> checkout</span><span><b>{k.lines}</b> paid lines</span></div>
-            {job?.request?.mind === "student" && <div className="mt-2 rounded-lg border border-emerald-200/30 bg-emerald-950/55 px-3 py-2 text-xs text-emerald-100">Local student brain · {k.student} shelf choices · {k.studentRoutes} aisle choices</div>}
-            {followed && <div className="live-stage-follow"><b>Shopper #{followed.shopper}</b><p>{TRIP[followed.mission] || "Shopping"} · {followed.total ? `paid ${money(followed.total)}` : "choosing products"}</p><button onClick={() => { S.current.followed = null; setFollowed(null); }}>Stop following</button></div>}
+            <div className="live-stage-statrow"><span><b>{view.inStore}</b> shopping</span><span><b>{k.done}</b> checked out</span></div>
+            {!followed && visibleShoppers.length > 0 && <label className="live-stage-follow block">
+              <span className="block font-semibold">Follow a shopper</span>
+              <select className="mt-2 w-full rounded border border-white/30 bg-slate-900 p-2 text-white"
+                value="" onChange={(event) => followShopper(day.trips.get(Number(event.target.value)))}>
+                <option value="" disabled>Choose a shopper</option>
+                {visibleShoppers.map((trip) => <option key={trip.shopper} value={trip.shopper}>
+                  {trip.shopperName || `Shopper #${trip.shopper}`}{trip.paidAt != null && trip.paidAt <= view.now ? " · Paid" : ""}
+                </option>)}
+              </select>
+            </label>}
+            {followed && <div className="live-stage-follow">
+              <ShopperTimeline trip={followed} now={view.now} day={day}
+                onClose={() => { S.current.followed = null; setFollowed(null); }} />
+            </div>}
           </div>
-          <aside className="live-stage-ledger" aria-label="Live checkout purchases">
+          <aside className={`live-stage-ledger ${followed ? "has-followed-shopper" : ""}`} aria-label="Live checkout purchases">
             <div className="flex items-center justify-between gap-2 border-b border-white/15 px-4 py-3"><div><p className="text-[10px] font-bold tracking-[.14em] text-emerald-200">CHECKOUT COUNTER</p><h2 className="mt-1 text-base font-bold text-white">Just paid</h2></div><span className="text-xs text-slate-300">{money(k.rev)}</span></div>
             <div className="max-h-[30vh] overflow-auto"><table className="w-full table-fixed text-xs"><thead className="text-left text-slate-400"><tr><th className="w-14 px-4 py-2">Time</th><th className="px-2 py-2">Product</th><th className="w-16 px-3 py-2 text-right">Amount</th></tr></thead><tbody>
               {day && view.rows.length ? view.rows.slice(0, 8).map((row, i) => <tr key={`${row.shopper}-${row.t}-${i}`} className="border-t border-white/10 text-slate-100"><td className="px-4 py-2 tabular-nums text-slate-300">{clock(row.t)}</td><td className="px-2 py-2" title={`Shopper #${row.shopper}: ${day.pname(row.product)}`}><div className="truncate">{day.pname(row.product)}{row.qty > 1 ? ` ×${row.qty}` : ""}</div><div className="mt-0.5 text-[10px] text-emerald-200">{decisionLabel(row.mind)}</div></td><td className="px-3 py-2 text-right font-semibold tabular-nums">{money(row.price * row.qty)}</td></tr>) : <tr><td colSpan="3" className="px-4 py-5 text-slate-300">Paid products appear here when shoppers finish at checkout.</td></tr>}
             </tbody></table></div>
           </aside>
-          <div className="live-stage-hint">{walkMode ? "WASD / arrows move · Shift faster · drag to look · Esc exits" : "Drag to pan · right-drag to turn · wheel to zoom · click a shopper to follow"}{control.rate === 20 && job?.running && <span> · Slow clock shows longer walks</span>}</div>
+          <div className="live-stage-hint">{walkMode ? "WASD / arrows move · Shift faster · drag to look · Esc exits" : "Click a shopper to see their list · scroll to zoom"}</div>
         </>}
       </section>
 

@@ -18,6 +18,9 @@ be checked against the right answer.
 
 ## Results at a glance
 
+**The Data Studio combines one LLM plan with a live student brain.** Groq or Gemini receives each fictional shopper's household needs, recent history, and a short list of products carried by the chosen store. It returns a compact product-and-quantity list. The trained student model then chooses aisles and shelf products as shoppers move, with no LLM calls during the trip. If cloud planning fails, the local list student or a safe catalog fallback keeps the store running. Store mechanics enforce movement, live stock, budget, and checkout; paid receipts are saved when shoppers pay. Watch Live shows up to 12 shoppers in one day; Generate ZIP uses up to 60 per day. Each profile represents about ten visitors in weighted summaries, while each receipt remains one individual synthetic receipt.
+See the [live NPC brain guide](docs/hybrid_npc_plan.md) for its flow and current limits.
+
 **Current live-studio diagnostic:** We compared 301 paid NPC baskets with 4,926 paid,
 receipt-observed super-store food purchases in the [USDA FoodAPS public-use survey](https://www.ers.usda.gov/data-products/foodaps-national-household-food-acquisition-and-purchase-survey).
 FoodAPS household weights are applied to observed purchase events. The NPCs have a similar
@@ -58,8 +61,9 @@ live output or of any particular store.
 | Picks a deal when offered | 34% | 23% | 3% |
 
 LLM shoppers react to price realistically but are less loyal and more deal-driven than real
-shoppers. The live studio uses local student models for shopper decisions and store rules for
-movement, inventory and checkout; it does not call an LLM for every NPC action.
+shoppers. The live studio uses Groq or Gemini to plan each shopper's product needs in one small
+batch request, then uses the student model for live aisle and shelf choices. The student never
+calls an LLM during the trip; store mechanics handle movement, inventory, budget, and checkout.
 
 ---
 
@@ -108,48 +112,22 @@ Store profiles supply the product range, opening hours, visitor volume, checkout
 layout. Add your store and upload its product CSV for store-specific inputs; the example profiles
 are generic formats. Missing details remain estimates. No retailer website scraping is required.
 
-## Thinking NPCs (v2)
+## What the NPC brain controls
 
-**Make data with the student models.** In a real-time store, the list model gives each NPC goals on
-entry. The student receives household requirements without a rule-generated product list. After every shelf, it scores the remaining goals again using the remaining budget,
-prices and stock; walking distance helps select the next aisle. At the shelf, the product model
-chooses from what is available at that moment. A local basket-completion model can choose checkout
-before the remaining aisles. The store engine enforces stock, the trip budget for optional items,
-and payment.
-When a local student cannot answer, store rules provide a fallback in the same in-store action
-loop. Each NPC chooses its next aisle after a shelf; its entire walk is not fixed on entry.
-Each trip also has explicit **NPC requirements** built from household size, time since the last trip,
-items depleted at home, basket goal and budget. A few depleted usual products become essentials.
-The rule brain puts them on the list; the student brain includes them among its candidate goals and
-visits their aisles before considering early checkout or browsing. The followed shopper panel shows
-these requirements, and exported `trips.csv` records `essential_items` and `essential_items_bought`.
-The Data studio page selects Student NPCs when both local list and shelf models are available.
-`checkout_events.csv` records the list and shelf brain for each paid item. Python advances the
-clock, checks stock and money, and writes the NPC's paid actions to CSV.
-As they walk, NPCs can also notice an unplanned product in a visible aisle. The list student
-rescores products it left off the entry list using current prices, stock and budget; the shelf
-student chooses what to buy when the NPC reaches that aisle. The chance that seeing a shelf
-creates a new stop is ESTIMATED from the store profile's `impulse_rate`.
-The live feed shows aisle, browse, product and early checkout choices. Student runs make no LLM calls.
+The cloud LLM reads a shopper's synthetic profile, household needs, recent trips, prices, and real
+store catalog options. It picks the day's intended products and quantities. The trained local
+student then decides how to walk the floor and which product to take from the shelf it sees, including
+live substitutions when stock or price changes. The Data Studio makes one LLM request per small
+batch of up to five shoppers, not one request per shelf.
 
-Train the checkout model once from local Instacart prior orders:
+RETINA runs the store world: clock, walking paths, shelves, inventory, checkout lanes, payment, and
+CSV writing. The simulator records the actual receipt after a shopper finishes checkout, so every
+row reflects an action that passed the store's stock and budget checks. If the LLM is unavailable,
+the local list student or a catalog-based fallback still lets shoppers enter and move. All receipts
+are synthetic; student agreement with its teacher does not prove agreement with real shoppers.
 
-```powershell
-retina trip-end --train
-```
-
-The model uses one ONNX inference after each eligible shelf. Its labels are online order lengths;
-they do not directly observe physical aisles or abandoned shopping intentions. See
-`models/trip_end_student/MODEL_CARD.md` for validation, the estimated in-store calibration, and limits.
-
-Visit timing is still rule driven. Browsing and early checkout use local model scores with estimated
-in-store calibration; physical trip labels would improve them. All output is simulated data.
-
-```powershell
-retina --mind student --period 1m        # 1w, 2w, 1m, 3m, 6m or 1y
-retina --mind student --period 1y --store convenience --reset
-retina --mind student --report           # what the student shoppers did
-```
+The standalone student-only CLI mode remains available for local experiments. See the
+[live NPC brain guide](docs/hybrid_npc_plan.md) for the plan format, request limits, and fallbacks.
 
 ```powershell
 retina --store supermarket --mind mix --days 10    # a panel of 50 NPCs think; the rest is the engine
@@ -233,6 +211,21 @@ decides and an unsure one asks the teacher, whose answer becomes a new label.
 ---
 
 ## Releases, local app and Docker (v2)
+
+### Private, on-demand cloud studio
+
+Open this repository in a GitHub Codespace. The `.devcontainer` installs the Python
+dependencies, builds the website, starts RETINA, and forwards port 8000. Open the
+forwarded **RETINA Data Studio** port from the Codespace's Ports panel. Keep that
+port **Private**; GitHub's private forwarded ports require your GitHub login.
+Set `GEMINI_API_KEY` as a GitHub Codespaces secret for this repository before
+starting the Codespace if you want Gemini shopping lists. Without it, shoppers
+continue with student lists. Generated runs live in `data/live/` in that
+Codespace and are ignored by Git; download ZIPs before deleting the Codespace.
+
+This is an on-demand private deployment, not an always-on public service. A
+GitHub Free personal account includes limited Codespaces compute and storage;
+stop the Codespace when you finish a session to preserve the free allowance.
 
 **Sample datasets.** Every version tag (`v*`) makes GitHub Actions run `retina release`: the four
 store formats, one simulated year each (engine), plus a thinking-NPC dataset made by the student

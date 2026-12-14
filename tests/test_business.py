@@ -18,6 +18,21 @@ TABLES = ["sales_transactions", "baskets", "daily_product_sales", "inventory_dai
           "products", "customers", "promotions"]
 
 
+def test_hybrid_dataset_card_identifies_actual_brains(tmp_path):
+    from types import SimpleNamespace
+    from retina.engine.business import card
+
+    kpis = pd.DataFrame([{"date": "2025-01-01", "net_sales": 10.0, "transactions": 1}])
+    sim = SimpleNamespace(seed=42, traffic_settings={"npc_scale": 0.1, "npc_limit": 3},
+                          mind=SimpleNamespace(mode="student", _hybrid_config={"provider": "groq"}))
+    text = card({"daily_store_kpis": kpis}, "Example", tmp_path / "example_hybrid", sim)
+    assert "a cloud LLM creates short product lists" in text
+    assert "the local student model handles live aisle movement and shelf choices" in text
+    assert "NPC arrival cap" in text
+    assert "ARRIVAL_CAP_REACHED" in text
+    assert "Model responses and timing can vary" in text
+
+
 @pytest.fixture(scope="module")
 def run(tmp_path_factory):
     live = tmp_path_factory.mktemp("live")
@@ -107,12 +122,12 @@ def test_app_offers_the_business_tables_first(run, monkeypatch):
     with pytest.raises(HTTPException) as error:
         server.download_business("convenience", "state.pkl")
     assert error.value.status_code == 404
-    monkeypatch.setattr(server, "StreamingResponse", lambda buffer, **kwargs: buffer.getvalue())
-    with zipfile.ZipFile(io.BytesIO(server.download_zip("convenience"))) as z:
+    with zipfile.ZipFile(io.BytesIO(server.download_zip("convenience").body)) as z:
         names = z.namelist()
     assert "convenience/sales_transactions.csv" in names and "convenience/DATA_DICTIONARY.md" in names
     assert "convenience/VALIDATION.md" in names and "convenience/VALIDATION.json" in names
     assert "convenience/extra/receipts.csv" in names
+    assert "convenience/RUN_SUMMARY.txt" in names
 
 
 def test_capped_realtime_day_has_no_expanded_estimate_after_start_time(tmp_path):

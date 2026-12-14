@@ -463,7 +463,7 @@ export class Store3D {
     const active = [];
     const waiting = {};
     for (const tr of day.T) {
-      if (now >= tr.start && now <= tr.end) active.push(tr);
+      if (now >= tr.start && now < tr.end) active.push(tr);
       if (tr.ready !== undefined && now >= tr.ready && now < tr.served)
         (waiting[tr.lane] = waiting[tr.lane] || []).push(tr);
       if (tr.paidAt == null || tr.paidAt > now || this.seenPaid.has(tr.shopper)) continue;
@@ -486,15 +486,13 @@ export class Store3D {
       this.checkoutFocusUntil = wallNow + 3000;
       this.lastCheckoutFocusAt = wallNow;
     }
-    for (const { tr } of paidShowing) if (!shown.includes(tr)) shown.push(tr);
     const live = new Set();
     for (const tr of shown) {
       live.add(tr.shopper);
       const n = this.npc(tr);
       const paid = this.receipts.has(tr.shopper) && paidShowing.some((r) => r.tr === tr);
-      const state = paid ? "queue" : stateOf(tr, now);
-      let p = posAt(tr, now);
-      if (paid) p = { x: L.lanes_x[tr.lane] - 1.35, y: L.lane_y - 2.1 };
+      const state = stateOf(tr, now);
+      const p = posAt(tr, now);
       const targetX = this.X(p.x), targetZ = this.Z(p.y);
       const oldX = n.body.position.x, oldZ = n.body.position.z;
       if (!n.positioned) {
@@ -517,7 +515,7 @@ export class Store3D {
       const after = posAt(tr, now + 0.08);
       const dx = after.x - before.x, dz = after.y - before.y;
       const moved = Math.hypot(n.body.position.x - oldX, n.body.position.z - oldZ);
-      const moving = moved > 0.012 && !paid;
+      const moving = moved > 0.012;
       if (moving) {
         const heading = Math.atan2(moved > 0.015 ? n.body.position.x - oldX : dx,
           moved > 0.015 ? n.body.position.z - oldZ : dz);
@@ -559,7 +557,7 @@ export class Store3D {
       const viewable = shown.filter((tr) => active.includes(tr) && !this.receipts.has(tr.shopper));
       const current = viewable.find((tr) => tr.shopper === this.focusId);
       const checkoutFocus = wallNow < this.checkoutFocusUntil
-        ? paidShowing.find(({ tr }) => tr.shopper === this.checkoutFocusId)?.tr : null;
+        ? paidShowing.find(({ tr }) => tr.shopper === this.checkoutFocusId && live.has(tr.shopper))?.tr : null;
       const keepCurrent = current && wallNow < this.focusHoldUntil;
       const tr = followed && active.includes(followed) ? followed
         : checkoutFocus || (keepCurrent ? current : viewable.find(isWalking) || current || viewable[0] || shown[0]);

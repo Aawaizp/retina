@@ -122,6 +122,10 @@ def build_parser():
     ap.add_argument("--start-time", help="first store time each day (HH:MM)")
     ap.add_argument("--student", choices=("auto", "off", "only"), default="auto",
                     help="mix runs: auto = the trained student decides when sure (default); off; only = no LLM")
+    ap.add_argument("--hybrid", action="store_true",
+                    help="cloud LLM shopping lists with trained student behavior in the live store")
+    ap.add_argument("--hybrid-provider", choices=("groq", "gemini"), default="groq")
+    ap.add_argument("--hybrid-local-model", default="llama3.2:3b", help=argparse.SUPPRESS)
     ap.add_argument("--products", metavar="CSV", help="your own products (see: retina products --template)")
     ap.add_argument("--products-mode", choices=("only", "add"), default="only",
                     help="only = the store sells just your products (default); add = the US catalog plus yours")
@@ -176,6 +180,8 @@ def live_args(args):
            "--panel", str(args.panel), "--provider", args.provider, "--student", args.student]
     if args.model:
         out += ["--model", args.model]
+    if args.hybrid:
+        out += ["--hybrid", "--hybrid-provider", args.hybrid_provider]
     for flag in ("status", "reset", "watch", "view", "yes", "report", "sync_view", "live", "payments"):
         if getattr(args, flag):
             out.append(f"--{flag.replace('_', '-')}")
@@ -427,7 +433,7 @@ def main(argv=None):
     if args.panel < 1:
         sys.exit("--panel must be 1 or more.")
     os.environ["RETINA_STORE"] = store                 # must be set BEFORE the engine is imported
-    if args.realtime:
+    if args.realtime or args.hybrid:
         os.environ["RETINA_ENGINE"] = "realtime"
     if args.products:
         use_products(args.products, args.products_mode, args.skip_bad_rows)

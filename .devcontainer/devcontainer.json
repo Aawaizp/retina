@@ -1,0 +1,16 @@
+{
+  "name": "RETINA private studio",
+  "image": "mcr.microsoft.com/devcontainers/python:3.13",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": { "version": "22" }
+  },
+  "forwardPorts": [8000],
+  "portsAttributes": {
+    "8000": {
+      "label": "RETINA Data Studio",
+      "onAutoForward": "notify"
+    }
+  },
+  "postCreateCommand": "python -m pip install -r requirements.txt && python -m pip install -e . && cd web && npm ci && npm run build",
+  "postStartCommand": "bash .devcontainer/start.sh"
+}

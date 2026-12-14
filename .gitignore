@@ -12,6 +12,9 @@ data/reference/foodaps/*.zip
 # Generated outputs (rebuild with the commands in README.md)
 data/simulated/
 data/live/
+data/live-*/
+gemini-*.log
+retina-*.zip
 data/export/
 data/experiments/
 data/focus/*/llm_cache.json

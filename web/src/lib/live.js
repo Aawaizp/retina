@@ -47,9 +47,28 @@ export class LiveDay {
   add(e) {
     const t = e.t, L = this.D.layout;
     this.tMax = Math.max(this.tMax, t);
+    if (e.k === "manifest_start") {
+      this.push({ event: "MANIFEST_START", t, shoppers: e.shoppers });
+      return;
+    }
+    if (e.k === "manifest_ready") {
+      this.push({ event: "MANIFEST_READY", t, shoppers: e.shoppers, model: e.model,
+                  fallbackShoppers: e.fallback_shoppers, provider: e.plan_provider });
+      return;
+    }
+    if (e.k === "manifest_fallback") {
+      this.push({ event: "MANIFEST_FALLBACK", t, shoppers: e.shoppers, reason: e.reason });
+      return;
+    }
+    if (e.k === "manifest_failed") {
+      this.push({ event: "MANIFEST_FAILED", t, shoppers: e.shoppers, reason: e.reason });
+      return;
+    }
     if (e.k === "enter") {
       const tr = { shopper: e.shopper, mission: e.mission, group: e.group,
-                   listBrain: e.list_brain, requirements: e.requirements,
+                   listBrain: e.list_brain, tripBrain: e.trip_brain, requirements: e.requirements,
+                   shopperName: e.shopper_name, shoppingList: e.shopping_list || [],
+                   plannerProvider: e.planner_provider, plannerModel: e.planner_model,
                    path: e.path, start: t, end: Infinity, events: [] };
       this.trips.set(e.shopper, tr);
       this.T.push(tr);
@@ -60,15 +79,20 @@ export class LiveDay {
     if (!tr) return;                                     // came in before we started listening
     if (e.k === "move") {
       const route = (e.path || []).map((point) => [...point]);
+      const last = tr.path.at(-1);
+      // Hold at the shelf until the next walk actually starts.
+      if (route.length && last && t > last[0]) tr.path.push([t, last[1], last[2]]);
       // Older streams ended a checkout route inside the register row. Draw its
       // approach in the cross-aisle so the shopper can walk into the chosen lane.
       if (e.to === "checkout" && route.length) route[route.length - 1][2] = L.y_front;
       for (const point of route) {
         const previous = tr.path.at(-1);
-        if (previous && previous[0] === point[0] && previous[1] === point[1] && previous[2] === point[2]) continue;
+        // Rounded event times can merge adjacent corners. Keep one position
+        // at that instant so interpolation never jumps between coordinates.
+        if (previous && point[0] <= previous[0]) continue;
         tr.path.push(point);
       }
-      if (e.decision?.reason === "basket_complete") {
+      if (["basket_complete", "brain_basket_complete"].includes(e.decision?.reason)) {
         const ev = { event: "MIND_CHECKOUT", shopper: e.shopper, t, ...e.decision, lines: e.lines };
         tr.events.push(ev);
         this.push(ev);
@@ -83,6 +107,22 @@ export class LiveDay {
         tr.events.push(ev);
         this.push(ev);
       }
+    } else if (e.k === "mind_wait") {
+      const ev = { event: "MIND_WAIT", shopper: e.shopper, t, brain: e.brain, phase: e.phase };
+      tr.events.push(ev);
+      this.push(ev);
+    } else if (e.k === "brain_plan") {
+      tr.planSource = e.brain;
+      tr.shoppingList = e.shopping_list || tr.shoppingList;
+      tr.plannerProvider = e.provider || tr.plannerProvider;
+      tr.plannerModel = e.model || tr.plannerModel;
+      for (const item of tr.shoppingList) if (item.product != null && item.name) this.names.set(item.product, item.name);
+      tr.tripPlan = { shoppingList: tr.shoppingList, provider: tr.plannerProvider,
+                      model: tr.plannerModel, source: tr.planSource };
+      const ev = { event: "MIND_TRIP_PLAN", shopper: e.shopper, shopperName: tr.shopperName,
+                   t, brain: e.brain, provider: tr.plannerProvider, shoppingList: tr.shoppingList };
+      tr.events.push(ev);
+      this.push(ev);
     } else if (e.k === "shelf") {
       for (const x of e.decisions || []) {
         if (x.product >= 0 && x.name) this.names.set(x.product, x.name);
@@ -102,7 +142,7 @@ export class LiveDay {
       const x = L.lanes_x[e.lane];
       Object.assign(tr, { lane: e.lane, ready: t, served: e.start });
       const standingX = x - 1.35;
-      const reach = Math.min(e.served - .15, t + Math.min(1.2, Math.max(.45, (e.start - t) * .5)));
+      const reach = Math.max(t, Math.min(e.served - .15, t + Math.min(1.2, Math.max(.45, (e.start - t) * .5))));
       const pass = t + (reach - t) * .65;
       tr.path.push([pass, standingX, L.y_front], [reach, standingX, L.lane_y - 2.1]);
       if (e.start > reach) tr.path.push([e.start, standingX, L.lane_y - 2.1]);
@@ -114,7 +154,7 @@ export class LiveDay {
       for (const x of e.lines) this.names.set(x.product, x.name);
       const items = e.lines.reduce((n, x) => n + x.qty, 0);
       Object.assign(tr, { total: e.total, items, minutes: Math.round((t + 1 - tr.start) * 10) / 10,
-                          paidAt: t, paidLines: e.lines,
+                          paidAt: t, paidLines: e.lines, receiptId: e.trip_id,
                           essentialItems: e.essential_items, essentialItemsBought: e.essential_items_bought });
       const ev = { event: "CHECKOUT", shopper: e.shopper, customer: e.customer, t, total: e.total, items, lane: e.lane, lines: e.lines };
       tr.events.push(ev);

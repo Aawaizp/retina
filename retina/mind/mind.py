@@ -14,6 +14,7 @@ are checked again by the engine. Every decision is logged in the NPC memory (ret
 """
 
 import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -22,6 +23,7 @@ from retina.engine.config import ROOT, PROFILE, RUN_ID, stream
 from retina.engine.personas import npc_facts, template_persona, varied_sample, clean
 from retina.memory.store import MemoryStore
 from retina.mind.cache import AnswerCache, fingerprint
+from retina.mind.hybrid_config import MAX_HYBRID_GOALS, MAX_HYBRID_OFFERS_PER_GOAL
 from retina.mind.teacher import (LLMTeacher, FakeTeacher, npc_block, request_tokens, PROMPT_VERSION, LETTERS,
                                  MAX_REQUEST_TOKENS)
 
@@ -35,6 +37,7 @@ PRICE_UP = 1.05               # dearer than remembered by more than 5% = worth a
 BATCH = 5                     # NPCs per LLM request
 PANEL = 50                    # thinking NPCs in a mix run (decided 12 Oct 2026)
 MAX_OPTIONS = 5
+HYBRID_STUDENT_CONFIDENCE = 0.85  # test agreement 83.7% at 11.3% coverage in the installed student model
 CACHE_FILE = (Path(os.environ["RETINA_CACHE_DIR"]) if os.environ.get("RETINA_CACHE_DIR")      # (release builds,
               else ROOT / "data" / "cache") / "mind_cache.sqlite"                               # tests)
 WHY_HERE = {"need": "ran out at home", "repeat": "you buy this regularly",
@@ -94,35 +97,63 @@ def role_of(card):
 class Mind:
     def __init__(self, sim, mode, run_dir, panel_size=PANEL, provider="auto", model=None,
                  cache_file=CACHE_FILE, say=print, student="auto", student_dir=None, labels_file=None,
-                 list_dir=None, shelf_action_dir=None):
+                 list_dir=None, shelf_action_dir=None, hybrid=False):
         if mode not in ("mix", "llm", "student"):
             raise ValueError(f"unknown mind '{mode}'")
         if student not in ("auto", "off", "only"):
             raise ValueError("student must be auto, off or only")
         self.sim, self.say = sim, say
-        if mode == "student":                                  # every NPC, the student only, never an LLM
+        if mode == "student" and not hybrid:                   # standard student runs require their model
             student = "only"
-        self.student, self.student_only = None, student == "only"
+        self.hybrid_requested = bool(hybrid)
+        # The LLM-plan mode may run without installed student weights, but it
+        # must never send uncertain shelf decisions to the remote teacher.
+        self.student, self.student_only = None, student == "only" or (mode == "student" and hybrid)
+        student_load_error = None
         if mode in ("mix", "student") and student != "off":
             from retina.student.model import Student, MODEL_DIR
             folder = student_dir or MODEL_DIR
             if Student.available(folder):
-                self.student = Student(folder)
+                try:
+                    self.student = Student(folder)
+                except Exception as error:
+                    if not hybrid:
+                        raise
+                    student_load_error = error
             elif student == "only":
                 raise SystemExit("--student only / --mind student need a trained student: retina collect, "
                                  "then retina train.")
-        self.lister = None                                     # the list student plans lists (student runs)
+        if hybrid and student == "off":
+            say("Student shelf assistant is turned off; the store's local shelf rules will handle live choices.")
+        elif hybrid and self.student is None:
+            detail = f" ({type(student_load_error).__name__})" if student_load_error else ""
+            say(f"Student shelf assistant unavailable{detail}; the store's local shelf rules will handle live choices.")
+        self.lister = None                                     # student advice on basket inclusion and quantity
         self.ender = None                                      # local basket-completion model at each shelf
         self.shelf_action = None                              # qualified local buy/skip shelf policy
         self.trip_size = None
+        student_list_error = None
         if mode == "student":
             from retina.student.listmodel import ListStudent, MODEL_DIR as LIST_DIR
+            list_folder = list_dir or LIST_DIR
+            if ListStudent.available(list_folder):
+                try:
+                    self.lister = ListStudent(list_folder)
+                except Exception as error:
+                    if not hybrid:
+                        raise
+                    student_list_error = error
+            elif not hybrid:
+                say("List student unavailable: NPC lists use the rule brain; shelf choices still use the student.")
+        if hybrid:
+            if self.lister is None:
+                detail = f" ({type(student_list_error).__name__})" if student_list_error else ""
+                say(f"Student list model unavailable{detail}; the LLM will create the list and the shelf student still runs live.")
+            else:
+                say("Student list model ready for local fallback and live aisle guidance.")
+        if mode == "student" and not hybrid:
             from retina.student.tripend import TripEndStudent
             from retina.student.shelf_action import ShelfActionPolicy, MODEL_DIR as ACTION_DIR
-            if ListStudent.available(list_dir or LIST_DIR):
-                self.lister = ListStudent(list_dir or LIST_DIR)
-            else:
-                say("List student unavailable: NPC lists use the rule brain; shelf choices still use the student.")
             if os.environ.get("RETINA_TRIP_SIZE_CALIBRATION") == "1" and PROFILE["id"] in {"retina_supercenter", "supercenter"}:
                 from retina.student.trip_size import TripSizePrior
                 self.trip_size = TripSizePrior()
@@ -203,6 +234,363 @@ class Mind:
             out.append(f"{day - d} days ago {items} items for ${spend:.0f}" + (f" ({top})" if top else ""))
         return out
 
+    def configure_hybrid(self, provider, local_model=None, *, planner=None, local=None,
+                         max_workers=1, max_pending=4):
+        """Configure the cloud trip planner; the trained student runs every live store action.
+
+        ``local_model`` and ``local`` are accepted for older callers, but are not
+        used. A local generative model never blocks the store or decides at shelves.
+        """
+        from retina.mind.context_planner import ContextPlanner
+
+        if self.mode != "student":
+            raise ValueError("LLM trip planning requires a student run")
+        if provider not in ("groq", "gemini"):
+            raise ValueError("trip planner provider must be groq or gemini")
+        planner = planner or ContextPlanner(provider)
+        if getattr(planner, "provider", None) != provider:
+            raise ValueError("trip planner provider does not match configuration")
+        cloud_model = getattr(planner, "model", None)
+        if not isinstance(cloud_model, str) or not cloud_model:
+            raise ValueError("trip planner needs a model name")
+        config = {"provider": provider, "cloud_model": cloud_model}
+        settings = self.memory.get("settings")
+        if not isinstance(settings, dict):
+            raise ValueError("run settings are missing")
+        previous = settings.get("hybrid")
+        if previous is not None and previous != config:
+            # Upgrade runs created by the former Ollama-manifest flow without
+            # requiring users to delete their store state.
+            if (isinstance(previous, dict) and previous.get("provider") == provider
+                    and previous.get("cloud_model") == cloud_model):
+                settings = {**settings, "hybrid": config}
+                self.memory.set("settings", settings)
+            else:
+                raise ValueError("LLM trip-planning settings differ from this saved run")
+        elif previous is None:
+            if self.sim.day > 0:
+                raise ValueError("cannot enable hybrid decisions in a saved student run")
+            self.memory.set("settings", {**settings, "hybrid": config})
+        self._hybrid_config, self._hybrid_planner = config, planner
+        self._hybrid_local = None
+        self.hybrid_requested = True
+        self.hybrid_runtime = None
+
+    def begin_hybrid_day(self, day):
+        """Prepare per-day plan storage; no model worker blocks in-store actions."""
+        if not hasattr(self, "_hybrid_config"):
+            raise ValueError("LLM trip planner has not been configured")
+        if type(day) is not int or day != self.sim.day:
+            raise ValueError("planned day must match the store day")
+        self.close_hybrid()
+        self.hybrid_runtime = None
+        self._hybrid_day = day
+        self._hybrid_prepared_trips = {}
+        self._hybrid_contexts = {}
+        self._hybrid_trips = {}
+        self._hybrid_pending = None
+        self._hybrid_executor = None
+        self._hybrid_entered = set()
+        self._hybrid_llm_list_shoppers = set()
+        self._hybrid_fallback_used = set()
+        self._hybrid_failed_shoppers = set()
+        self._hybrid_manifest_stats = {"fallback_shoppers": 0}
+
+    def prepare_hybrid(self, day, visitors, dice, ctx, on_progress=None):
+        """Prepare fallback trips immediately and request the LLM plan in the background."""
+        import copy
+        from retina.engine.shopping import make_trip_context
+
+        preparation_started = time.perf_counter()
+        self._hybrid_planning_started = preparation_started
+        if getattr(self, "_hybrid_day", None) != day:
+            raise ValueError("trip-planning day has not been started")
+        sh = self.sim.shoppers
+        inputs, cached_contexts = [], {}
+        sample = getattr(self, "bulk_cloud_sample", 0)
+        cloud_visitors = set()
+        if sample and len(visitors):
+            rng = stream(STREAM_MIND_LIST, day, 987)
+            cloud_visitors = set(rng.choice(visitors, min(sample, len(visitors)), replace=False))
+            visitors = sorted(visitors, key=lambda shopper: shopper not in cloud_visitors)
+        for visitor in visitors:
+            s = int(visitor)
+            prices = ctx["prices_g"][int(sh.sensitivity_group[s])]
+            trip = make_trip_context(s, day, sh, copy.deepcopy(dice[s]), prices)
+            card = self.card(s, day)
+            self._plan_hybrid_candidates(s, day, ctx, trip)
+            self._fallback_hybrid_list(s, day, ctx, trip)
+            self.roles.setdefault(s, role_of(card))
+            self._hybrid_trips[s] = trip
+            self._save_prepared_hybrid_trip(s, trip)
+            if sample and s not in cloud_visitors:
+                continue
+            essentials = set(trip["requirements"].essential_products)
+            # Keep provider requests compact even when the student has a large candidate pool.
+            offers = sorted(trip["browse_candidates"],
+                            key=lambda item: item["product"] not in essentials)[:24]
+            essentials.intersection_update(item["product"] for item in offers)
+            planner_input = {"id": s, "facts": card["facts"], "persona": card["persona"],
+                           "requirements": trip["requirements"].public(self.sim.store),
+                           "essential_product_ids": sorted(int(p) for p in essentials),
+                           "max_list_items": max(
+                               len(trip["requirements"].essential_products),
+                               min(len(offers), int(trip["requirements"].target_items))),
+                           "candidate_products": [self._planner_candidate(item) for item in offers],
+                           "memory": self.remembers(s, day)}
+            saved = self.memory.shopper_context(s, day)
+            if self._saved_hybrid_context_is_usable(saved, planner_input, trip):
+                try:
+                    self._install_llm_list(s, day, trip, saved)
+                    cached_contexts[str(s)] = saved
+                    self._hybrid_contexts[s] = saved
+                    self._hybrid_llm_list_shoppers.add(s)
+                    self._save_prepared_hybrid_trip(s, trip)
+                    if sample:
+                        cloud_visitors.discard(s)
+                        if len(inputs) == len(cloud_visitors):
+                            self._submit_hybrid_batches(inputs, day, ctx)
+                            inputs = []
+                    continue
+                except (KeyError, TypeError, ValueError):
+                    pass
+            inputs.append(planner_input)
+            if sample and len(inputs) == len(cloud_visitors):
+                self._submit_hybrid_batches(inputs, day, ctx)
+                inputs = []
+
+        self._submit_hybrid_batches(inputs, day, ctx)
+        self._hybrid_manifest_stats = {
+            "day_setup_seconds": round(time.perf_counter() - preparation_started, 2),
+            "fallback_shoppers": 0, "plan_provider": self._hybrid_config["provider"],
+            "planning_pending": self._hybrid_pending is not None,
+        }
+        return cached_contexts
+
+    def _submit_hybrid_batches(self, inputs, day, ctx):
+        from concurrent.futures import ThreadPoolExecutor
+
+        previous = getattr(self, "_bulk_cloud_future", None)
+        if previous is not None and not previous.done():
+            return
+        if previous is not None and not previous.cancelled():
+            error = previous.exception()
+            if error and "daily quota exhausted" in str(error):
+                self._bulk_cloud_quota_exhausted = True
+        if inputs and not getattr(self, "_bulk_cloud_quota_exhausted", False):
+            inputs.sort(key=lambda item: ctx["minute"].get(int(item["id"]), 0))
+            self._hybrid_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="retina-trip-planner")
+            batches = [inputs[start:start + 2] for start in range(0, len(inputs), 2)]
+            self._hybrid_pending = [{
+                "future": self._hybrid_executor.submit(self._hybrid_planner.plan, batch),
+                "shopper_ids": [int(item["id"]) for item in batch],
+                "day": int(day),
+            } for batch in batches]
+            if getattr(self, "bulk_cloud_sample", 0):
+                self._bulk_cloud_future = self._hybrid_pending[-1]["future"]
+
+    def _saved_hybrid_context_is_usable(self, context, planner_input, trip):
+        if (not isinstance(context, dict)
+                or context.get("provider") != self._hybrid_config["provider"]
+                or context.get("model") != self._hybrid_config["cloud_model"]
+                or not isinstance(context.get("shopping_list"), list)):
+            return False
+        try:
+            self._install_llm_list(int(planner_input["id"]), self._hybrid_day, trip, context)
+            return True
+        except (KeyError, TypeError, ValueError):
+            return False
+
+    def _save_prepared_hybrid_trip(self, shopper, trip):
+        fields = ("plan", "planned", "list_by", "intent_candidates", "browse_candidates", "llm_plan",
+                  "mission", "requirements")
+        self._hybrid_prepared_trips[int(shopper)] = {key: trip[key] for key in fields if key in trip}
+
+    def poll_hybrid_plans(self):
+        """Drain every batch ready before the current shopper event."""
+        latest = None
+        while self._hybrid_pending and self._hybrid_pending[0]["future"].done():
+            latest = self._apply_hybrid_batch(self._hybrid_pending.pop(0))
+        if not self._hybrid_pending:
+            self._hybrid_pending = None
+        return latest
+
+    def wait_for_initial_hybrid_plan(self, seconds=10):
+        """Give one cloud batch a bounded chance to plan before shoppers enter."""
+        from concurrent.futures import wait
+
+        if not self._hybrid_pending:
+            return None
+        wait([self._hybrid_pending[0]["future"]], timeout=max(0, seconds))
+        return self.poll_hybrid_plans()
+
+    def _apply_hybrid_batch(self, pending):
+        """Apply completed cloud plans on the simulation thread; never wait for a response."""
+        future = pending["future"]
+        try:
+            contexts = future.result()
+            expected = {str(shopper) for shopper in pending["shopper_ids"]}
+            if not isinstance(contexts, dict) or not contexts or not set(contexts) <= expected:
+                raise ValueError("planner returned no usable shopper lists")
+        except Exception as error:
+            self._hybrid_failed_shoppers.update(pending["shopper_ids"])
+            self._hybrid_manifest_stats.update(
+                fallback_shoppers=len(self._hybrid_fallback_used), planning_pending=bool(self._hybrid_pending),
+                day_setup_seconds=round(time.perf_counter() - self._hybrid_planning_started, 2))
+            from retina.mind.context_planner import ContextPlannerError
+            detail = str(error) if isinstance(error, ContextPlannerError) else type(error).__name__
+            if getattr(self, "bulk_cloud_sample", 0) and "daily quota exhausted" in detail:
+                self._bulk_cloud_quota_exhausted = True
+            self.say(f"{self._hybrid_config['provider'].title()} trip planning failed; using local lists ({detail}).")
+            return {"kind": "fallback", "shoppers": len(pending["shopper_ids"]),
+                    "reason": f"{self._hybrid_config['provider']} planning failed ({type(error).__name__})"}
+
+        rejected = []
+        for shopper_id in pending["shopper_ids"]:
+            shopper = int(shopper_id)
+            context = contexts.get(str(shopper))
+            trip = self._hybrid_trips[shopper]
+            try:
+                if not isinstance(context, dict):
+                    raise ValueError("planner returned an invalid shopper context")
+                if (context.get("provider") != self._hybrid_config["provider"]
+                        or context.get("model") != self._hybrid_config["cloud_model"]):
+                    raise ValueError("planner provider does not match this run")
+                if shopper not in self._hybrid_entered:
+                    self._install_llm_list(shopper, pending["day"], trip, context)
+                    self._save_prepared_hybrid_trip(shopper, trip)
+                    self._hybrid_llm_list_shoppers.add(shopper)
+                self._hybrid_contexts[shopper] = context
+                self.memory.add_shopper_context(shopper, pending["day"], context)
+            except Exception as error:
+                rejected.append(shopper)
+                self._hybrid_failed_shoppers.add(shopper)
+                self.say(f"Shopper {shopper} received an unusable LLM list; the local plan remains active ({type(error).__name__}).")
+        self._hybrid_manifest_stats.update(
+            fallback_shoppers=len(self._hybrid_fallback_used), planning_pending=bool(self._hybrid_pending),
+            day_setup_seconds=round(time.perf_counter() - self._hybrid_planning_started, 2))
+        if rejected:
+            return {"kind": "fallback", "shoppers": len(rejected),
+                    "reason": "some Gemini or Groq lists were unavailable or invalid"}
+        return {"kind": "ready", "shoppers": len(pending["shopper_ids"]),
+                "fallback_shoppers": len(self._hybrid_fallback_used),
+                "plan_provider": self._hybrid_config["provider"],
+                "model": self._hybrid_config["cloud_model"]}
+
+    @staticmethod
+    def _planner_candidate(item):
+        """Keep prompt rows small while preserving real product and price details."""
+        return {key: item[key] for key in ("product", "name", "department", "aisle", "price", "deal",
+                                           "times", "ran_out", "days_left", "source") if key in item}
+
+    def _install_llm_list(self, shopper, day, trip, context):
+        candidates = {int(item["product"]): item for item in trip.get("browse_candidates", [])}
+        essentials = set(int(p) for p in trip["requirements"].essential_products)
+        selected, seen = [], set()
+        for item in context["shopping_list"]:
+            product, quantity = item["product"], item["quantity"]
+            if type(product) is not int or product not in candidates or product in seen:
+                raise ValueError("LLM list includes a product outside the shopper's catalog")
+            if type(quantity) is not int or not 1 <= quantity <= 6:
+                raise ValueError("LLM list has an invalid quantity")
+            selected.append((candidates[product], quantity, item.get("reason", "planned need")))
+            seen.add(product)
+        if not essentials.issubset(seen):
+            raise ValueError("LLM list omitted a required household item")
+        max_items = max(len(essentials), min(len(candidates), int(trip["requirements"].target_items)))
+        while len(selected) > max_items:
+            remove = next((index for index in range(len(selected) - 1, -1, -1)
+                           if int(selected[index][0]["product"]) not in essentials), None)
+            if remove is None:
+                break
+            selected.pop(remove)
+        budget = float(trip["budget"]) if np.isfinite(trip["budget"]) else None
+        if budget is not None:
+            def planned_total():
+                return sum(float(candidate["price"]) * quantity
+                           for candidate, quantity, _ in selected)
+            while planned_total() > budget + 1e-9:
+                remove = next((index for index in range(len(selected) - 1, -1, -1)
+                               if int(selected[index][0]["product"]) not in essentials), None)
+                if remove is not None:
+                    selected.pop(remove)
+                    continue
+                reduce = next((index for index in range(len(selected) - 1, -1, -1)
+                              if selected[index][1] > 1), None)
+                if reduce is None:
+                    break
+                candidate, quantity, reason = selected[reduce]
+                selected[reduce] = (candidate, quantity - 1, reason)
+        plan, intent_candidates, shopping_list = [], {}, []
+        for index, (candidate, quantity, reason) in enumerate(selected):
+            product = int(candidate["product"])
+            source = str(candidate.get("source", "new idea"))
+            route = (("need" if candidate.get("ran_out") or product in essentials else "repeat")
+                     if source == "usual" else "partner" if source == "goes with" else "new")
+            plan.append((product, route, False, route == "partner",
+                         stream(STREAM_MIND_LIST_ITEM, day, shopper, index).random(11), quantity))
+            intent_candidates[index] = candidate
+            shopping_list.append({"product": product, "name": candidate["name"],
+                                  "quantity": quantity, "reason": reason})
+        trip.update(plan=plan, planned=len(plan), list_by="LLM shopping plan",
+                    intent_candidates=intent_candidates, llm_plan=shopping_list)
+
+    def _fallback_hybrid_list(self, shopper, day, ctx, trip):
+        """Use the local list student when available, otherwise keep grounded needs."""
+        if self.lister is not None:
+            try:
+                self._plan_list(shopper, day, ctx, trip)
+                trip["list_by"] = "student fallback list"
+                return
+            except Exception as error:
+                self.say(f"Student list fallback failed for shopper {shopper}; using household needs ({type(error).__name__}).")
+        candidates = list(trip.get("browse_candidates", []))
+        essential = set(int(p) for p in trip["requirements"].essential_products)
+        candidates.sort(key=lambda item: (int(item["product"]) not in essential,
+                                         not bool(item.get("ran_out")),
+                                         item.get("source") not in ("usual", "goes with"),
+                                         not bool(item.get("deal")),
+                                         -int(item.get("times", 0)), int(item["product"])))
+        target = max(len(essential), min(len(candidates), int(trip["requirements"].target_items)))
+        chosen = candidates[:target]
+        intent_candidates, plan = {}, []
+        for index, item in enumerate(chosen):
+            product = int(item["product"])
+            source = str(item.get("source", "new idea"))
+            route = (("need" if item.get("ran_out") or product in essential else "repeat")
+                     if source == "usual" else "partner" if source == "goes with" else "new")
+            plan.append((product, route, False, route == "partner",
+                         stream(STREAM_MIND_LIST_ITEM, day, shopper, index).random(11), 1))
+            intent_candidates[index] = item
+        trip.update(plan=plan, planned=len(plan), list_by="household needs fallback",
+                    intent_candidates=intent_candidates)
+
+    @staticmethod
+    def _hybrid_arrival_time(ctx, shopper):
+        minute = float(ctx.get("minute", {}).get(int(shopper),
+                       ctx.get("hour", {}).get(int(shopper), 0) * 60))
+        whole = int(minute) % (24 * 60)
+        return f"{whole // 60:02d}:{whole % 60:02d}"
+
+    def close_hybrid(self):
+        """Discard per-day plans and stop accepting results from a background LLM request."""
+        runtime = getattr(self, "hybrid_runtime", None)
+        if runtime is not None:
+            runtime.close(wait=False)
+        executor = getattr(self, "_hybrid_executor", None)
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+        self._hybrid_executor = None
+        self._hybrid_pending = None
+        self.hybrid_runtime = None
+        self._hybrid_prepared_trips = {}
+        self._hybrid_contexts = {}
+        self._hybrid_trips = {}
+        self._hybrid_entered = set()
+        self._hybrid_llm_list_shoppers = set()
+        self._hybrid_fallback_used = set()
+        self._hybrid_failed_shoppers = set()
+
     # ------------------------------------------------------------ decide
     def decide(self, day, trips, ctx):
         """trips = {npc: trip from make_list} -> {npc: (trip, {list position: decision})}.
@@ -259,11 +647,207 @@ class Mind:
 
     # ------------------------------------------------- real time (realtime.py)
     def start_trip(self, day, s, trip, ctx):
-        """The NPC walks in: the list student plans today's list (student runs) and the role card is read."""
-        if self.lister is not None:
+        """Install the day's LLM list or build a normal student list on entry."""
+        prepared = getattr(self, "_hybrid_prepared_trips", {}).pop(int(s), None)
+        if prepared is not None:
+            trip.update(prepared)
+        elif getattr(self, "hybrid_requested", False):
+            self._plan_hybrid_candidates(s, day, ctx, trip)
+            self._fallback_hybrid_list(s, day, ctx, trip)
+        elif self.lister is not None:
             self._plan_list(s, day, ctx, trip)
+        if getattr(self, "hybrid_requested", False):
+            shopper = int(s)
+            self._hybrid_entered.add(shopper)
+            if trip.get("list_by") == "LLM shopping plan":
+                self._hybrid_llm_list_shoppers.add(shopper)
+            else:
+                self._hybrid_fallback_used.add(shopper)
         self.roles.setdefault(s, role_of(self.card(s, day)))
         return trip
+
+    def _hybrid_manifest_goals(self, s, day, trip, ctx):
+        """Give the batched NPC brain live catalog offers plus optional student rankings."""
+        from retina.student.features import npc_numbers
+
+        shopper = int(s)
+        group = int(self.sim.shoppers.sensitivity_group[shopper])
+        prices, promo, table = ctx["prices_g"][group], ctx["promo_g"][group], ctx["tables"][group]
+        essential_products = set(int(p) for p in trip["requirements"].essential_products)
+        floor = self.sim.store.floor
+        list_advice = self._hybrid_student_list_advice(shopper, day, trip)
+        goals = []
+        for index, entry in enumerate(trip["plan"]):
+            wanted, route = int(entry[0]), str(entry[1])
+            _, options = self.options(shopper, index, day, wanted, table, prices, promo, ctx["regular"])
+            student_ranking = None
+            if self.student is not None and options:
+                try:
+                    chosen, confidence, probabilities = self.student.choose(
+                        npc_numbers(self.sim.shoppers, shopper), route, trip["mission"], options, wanted, rng=None)
+                    eligible = [option for option in options if option["in_stock"]]
+                    if chosen is not None and eligible:
+                        ranking = sorted(zip(eligible, probabilities), key=lambda pair: -float(pair[1]))[:3]
+                        student_ranking = {"confidence": round(float(confidence), 4),
+                                           "suggested_product": int(chosen["product"]),
+                                           "top_products": [{"product": int(option["product"]),
+                                                             "score": round(float(score), 4)}
+                                                            for option, score in ranking]}
+                except Exception as error:
+                    self.say(f"Student shelf advice failed for shopper {shopper}; Ollama will plan without it ({type(error).__name__}).")
+            offer_by_product = {int(option["product"]): option for option in options}
+            preferred_products = [wanted]
+            if student_ranking:
+                preferred_products.append(student_ranking["suggested_product"])
+            preferred_products.extend(int(option["product"]) for option in options
+                                      if option["usual"] or option["deal"])
+            if student_ranking:
+                preferred_products.extend(item["product"] for item in student_ranking["top_products"])
+            preferred_products.extend(int(option["product"]) for option in options)
+            selected_products = []
+            for product in preferred_products:
+                if product in offer_by_product and product not in selected_products:
+                    selected_products.append(product)
+                if len(selected_products) == MAX_HYBRID_OFFERS_PER_GOAL:
+                    break
+            offers = []
+            for product in selected_products:
+                option = offer_by_product[product]
+                offers.append({"product": product, "name": option["name"],
+                               "price": float(option["price"]), "regular_price": float(option["regular"]),
+                               "last_paid_price": option.get("last_price"),
+                               "in_stock": bool(option["in_stock"]),
+                               "stock": int(self.sim.inv.stock[product]), "deal": bool(option["deal"]),
+                               "usual": bool(option["usual"]), "previous_purchases": int(option["times"])})
+            if student_ranking:
+                student_ranking["top_products"] = [item for item in student_ranking["top_products"]
+                                                    if item["product"] in selected_products]
+            candidate = trip.get("intent_candidates", {}).get(index, {})
+            product_aisle = int(floor.product_aisle[wanted])
+            goals.append({"item": index, "product": wanted,
+                          "aisle": str(floor.aisle_names[product_aisle]), "route": route,
+                          "essential": wanted in essential_products,
+                          "ran_out_at_home": bool(candidate.get("ran_out", False)),
+                          "days_left_at_home": int(candidate.get("days_left", 0) or 0),
+                          "usual_quantity": int(entry[5]) if len(entry) > 5 else 1,
+                          "candidate_source": str(candidate.get("source", "household need")),
+                          "offers": offers, "student_ranking": student_ranking,
+                          "student_list_advice": list_advice.get(wanted)})
+        return goals
+
+    def _hybrid_student_list_advice(self, shopper, day, trip):
+        """Return learned basket-inclusion and quantity suggestions without owning the decision."""
+        if self.lister is None:
+            return {}
+        from retina.student.features import npc_numbers
+        from retina.student.listtrain import policy, scenario_matrix
+
+        try:
+            sh = self.sim.shoppers
+            candidates_by_item = trip.get("intent_candidates", {})
+            candidates = [candidates_by_item[index] for index in sorted(candidates_by_item)]
+            if not candidates:
+                return {}
+            last = int(sh.last_trip_day[int(shopper)])
+            budget = float(trip["budget"]) if np.isfinite(trip["budget"]) else None
+            scenario = {"candidates": candidates,
+                        "npc_x": npc_numbers(sh, int(shopper)),
+                        "usual_items": float(sh.basket_mean[int(shopper)]),
+                        "since": int(day - last) if last >= 0 else None,
+                        "budget": budget}
+            features = scenario_matrix(scenario, self.lister.rebuy)
+            scores = policy(self.lister.probabilities(features), features,
+                            self.lister.shift, self.lister.habit)
+            quantities = np.asarray(self.lister.qty.run(
+                None, {self.lister.qty.get_inputs()[0].name: features})[0], dtype=float).reshape(-1)
+            advice = {}
+            for candidate, score, quantity in zip(candidates, scores, quantities):
+                product = int(candidate["product"])
+                advice[product] = {"inclusion_probability": round(float(score), 4),
+                                  "suggested_quantity": int(np.clip(np.round(quantity), 1, 6))}
+            return advice
+        except Exception as error:
+            self.say(f"Student basket advice failed for shopper {shopper}; Ollama will plan without it ({type(error).__name__}).")
+            return {}
+
+    def hybrid_manifest(self, s):
+        return getattr(self, "_hybrid_manifest_plans", {}).get(int(s))
+
+    def hybrid_manifest_goals(self, s):
+        return getattr(self, "_hybrid_goals_by_shopper", {}).get(int(s), [])
+
+    def hybrid_manifest_decision(self, s, item, trip, options, remaining_budget):
+        """Use the day plan if its exact purchase still fits the live shelf and budget."""
+        manifest = self.hybrid_manifest(s)
+        if manifest is None:
+            return None
+        planned = next((action for action in manifest["actions"] if action["item"] == int(item)), None)
+        if planned is None:
+            return None
+        context = {"context_provider": manifest.get("context_provider"),
+                   "context_model": manifest.get("context_model"), "provider": "ollama",
+                   "model": manifest.get("model"), "mind": "llm", "manifest": True,
+                   "reason": planned.get("reason", "planned before the store opened")}
+        if planned["action"] == "skip":
+            return {**planned, **context}
+        offer = next((option for option in options if int(option["product"]) == planned["product"]), None)
+        if (offer is None or not offer["in_stock"] or int(offer.get("stock", 0)) < planned["qty"]
+                or (remaining_budget is not None
+                    and float(offer["price"]) * planned["qty"] > remaining_budget + 1e-9)):
+            return None
+        return {**planned, **context}
+
+    def _plan_hybrid_candidates(self, s, day, ctx, trip):
+        """Build a small real-product catalog and a safe fallback list for the LLM."""
+        from retina.student.listplan import candidates
+
+        shopper = int(s)
+        group = int(self.sim.shoppers.sensitivity_group[shopper])
+        prices = ctx["prices_g"][group]
+        regular = ctx["regular"]
+        promo = ctx["promo_g"][group]
+        pool = candidates(self.sim, shopper, day, prices, regular, promo,
+                          stream(STREAM_MIND_LIST, day, shopper, 2))
+        required = set(int(p) for p in trip["requirements"].essential_products)
+        by_product = {int(item["product"]): item for item in pool}
+        store, sh, inv = self.sim.store, self.sim.shoppers, self.sim.inv
+        names = store.products["product_name"]
+        home, pantry = sh.home[shopper] or {}, sh.pantry[shopper] or {}
+        counts = sh.counts[shopper] or {}
+        for product in trip["requirements"].essential_products:
+            product = int(product)
+            if product in by_product or not inv.sellable[product]:
+                continue
+            left = max(home.get(product, -1), pantry.get(product, -1))
+            regular_price = float(regular[product])
+            price = float(prices[product])
+            by_product[product] = {"product": product, "name": str(names.iat[product]),
+                                   "brand": str(store.products["brand"].iat[product] or ""),
+                                   "aisle": str(store.aisle_of[product]),
+                                   "department": str(store.products["department"].iat[product]),
+                                   "price": round(price, 2), "regular": round(regular_price, 2),
+                                   "deal": bool(promo[product]),
+                                   "off": round((1 - price / regular_price) * 100, 1)
+                                   if regular_price > 0 else 0,
+                                   "times": int(counts.get(product, 0)),
+                                   "ran_out": left <= day,
+                                   "days_left": max(0, int(left - day)), "source": "usual"}
+        essentials = [by_product[int(p)] for p in trip["requirements"].essential_products
+                      if int(p) in by_product]
+        essential_ids = {int(item["product"]) for item in essentials}
+        optional = [item for item in pool if int(item["product"]) not in essential_ids]
+        pool = essentials + optional[:max(0, MAX_HYBRID_GOALS - len(essentials))]
+
+        plan, intent_candidates = [], {}
+        for index, item in enumerate(pool):
+            source = item["source"]
+            route = ("need" if item["ran_out"] else "repeat") if source == "usual" else \
+                    "partner" if source == "goes with" else "new"
+            plan.append((int(item["product"]), route, False, route == "partner",
+                         stream(STREAM_MIND_LIST_ITEM, day, shopper, index).random(11), 1))
+            intent_candidates[index] = item
+        trip.update(plan=plan, planned=len(plan), list_by="catalog fallback",
+                    intent_candidates=intent_candidates, browse_candidates=pool)
 
     def at_shelf(self, day, s, trip, ctx):
         """{list position: decision} that decides WHEN the shopper stands at the shelf - with the stock,
@@ -307,6 +891,76 @@ class Mind:
         self.memory.add_decisions([row])
         self.today.setdefault("rows", []).append(row)
         return d
+
+    def record_hybrid_decision(self, day, s, k, trip, ctx, decision, current_options, actual):
+        """Record the local proposal and the store's applied outcome after a shelf visit."""
+        wanted, route = int(trip["plan"][k][0]), trip["plan"][k][1]
+        actual_product = int(actual["product"])
+        source = decision.get("mind", "llm")
+        provider = decision.get("provider", "ollama")
+        row = {"day": int(day), "hour": int(ctx["hour"][s]), "npc": int(s), "item": int(k),
+               "aisle": str(self.sim.store.aisle_of[wanted]), "route": route,
+               "trigger": ("day_manifest_action" if decision.get("manifest") else
+                           "student_confident_shelf" if source == "student" else "local_llm_shelf"),
+               "engine_product": wanted,
+               "options": [{key: option.get(key) for key in ("letter", "product", "price", "regular", "deal",
+                             "times", "in_stock", "usual", "w", "pop", "stock")} for option in current_options],
+               "provider": provider, "model": decision.get("model"), "cached": 0, "valid": 1,
+               "problem": None, "mind": actual.get("mind", source), "product": actual_product,
+               "why_type": "skip" if actual_product < 0 else "buy", "why": actual.get("why", ""),
+               "qty": int(actual.get("qty", 0)), "proposed_product": int(decision["product"]),
+               "proposed_qty": int(decision["qty"]), "constraint": actual.get("constraint"),
+               "confidence": decision.get("confidence"),
+               "context_provider": decision.get("context_provider"), "context_model": decision.get("context_model"),
+               "manifest": int(bool(decision.get("manifest")))}
+        if s in ctx.get("minute", {}):
+            row["minute"] = ctx["minute"][s]
+        self.memory.add_decisions([row])
+        self.today.setdefault("rows", []).append(row)
+
+    def hybrid_student_advice(self, s, item, trip, options, remaining_budget):
+        """Give Ollama a learned ranking when the live shelf differs from its day plan."""
+        if self.student is None or not options:
+            return None
+        from retina.student.features import npc_numbers
+
+        entry = trip["plan"][item]
+        wanted, route = int(entry[0]), str(entry[1])
+        eligible = [option for option in options if option.get("in_stock")
+                    and (remaining_budget is None or float(option["price"]) <= remaining_budget + 1e-9)]
+        if not eligible:
+            return None
+        try:
+            _, confidence, probabilities = self.student.choose(
+                npc_numbers(self.sim.shoppers, int(s)), route, trip["mission"], eligible, wanted, rng=None)
+        except Exception as error:
+            self.say(f"Student live shelf advice failed for shopper {s}; Ollama will decide ({type(error).__name__}).")
+            return None
+        if len(probabilities) == 0:
+            return None
+        ranking = sorted(zip(eligible, probabilities), key=lambda pair: -float(pair[1]))[:3]
+        return {"confidence": round(float(confidence), 4),
+                "high_confidence": bool(confidence >= max(
+                    HYBRID_STUDENT_CONFIDENCE, float(self.student.threshold))),
+                "top_products": [{"product": int(option["product"]), "score": round(float(score), 4)}
+                                 for option, score in ranking]}
+
+    def record_hybrid_trip_plan(self, day, s, ctx, goals, plan):
+        """Persist the NPC's daily LLM manifest and its planned shelf actions."""
+        selected = set(plan["item_order"])
+        row = {"day": int(day), "hour": int(ctx["hour"][s]), "npc": int(s), "item": -1,
+               "aisle": "", "route": "day_manifest", "trigger": "day_manifest",
+               "engine_product": -1, "options": goals, "provider": "ollama",
+               "model": plan.get("model"), "cached": 0, "valid": 1, "problem": None,
+               "mind": "llm", "product": -1, "why_type": "trip_plan",
+               "why": str(plan.get("reason", "")),
+               "context_provider": plan.get("context_provider"),
+               "context_model": plan.get("context_model"),
+               "item_order": plan["item_order"], "selected_goals": sorted(selected),
+               "checkout_after": int(plan["checkout_after"]),
+               "planned_actions": plan.get("actions", [])}
+        self.memory.add_decisions([row])
+        self.today.setdefault("rows", []).append(row)
 
     def decide_shelf_action(self, day, s, k, trip, ctx, spent, budget):
         """Let the qualified local policy act on the shelf as it exists this minute.
@@ -363,14 +1017,15 @@ class Mind:
         from retina.student.listplan import STREAM_LIST, candidates
         sh = self.sim.shoppers
         g = int(sh.sensitivity_group[s])
+        prior = self.trip_size
+        target = prior.sample(stream(STREAM_MIND_LIST, day, s, 1), len(self.sim.inv.stock)) if prior else None
         cands = candidates(self.sim, s, day, ctx["prices_g"][g], ctx["regular"], ctx["promo_g"][g],
-                           stream(STREAM_LIST, day, s))
+                           stream(STREAM_LIST, day, s), target_lines=target)
         last = sh.last_trip_day[s]
         budget = trip["budget"] if np.isfinite(trip["budget"]) else None
         scenario = {"candidates": cands, "npc_x": npc_numbers(sh, s), "usual_items": float(sh.basket_mean[s]),
                     "since": int(day - last) if last >= 0 else None, "budget": budget}
-        prior = getattr(self, "trip_size", None)
-        target = prior.sample(stream(STREAM_MIND_LIST, day, s, 1), len(cands)) if prior and cands else None
+        target = min(target, len(cands)) if target is not None and cands else None
         requirements = trip.get("requirements")
         if requirements is None:
             from retina.engine.requirements import NPCRequirements
@@ -390,6 +1045,22 @@ class Mind:
                 essential_products=requirements.due_products[:essential_count])
         chosen = list(self.lister.plan(scenario, stream(STREAM_MIND_LIST, day, s), target_lines=target,
                                        required_products=requirements.essential_products if target is not None else ()))
+        if target is not None and target >= 18:
+            # FoodAPS large trips need a quantity tail as well as more distinct items.
+            # Use the student's selected products and add affordable pantry quantities.
+            remaining = float(trip["budget"]) - sum(c["price"] * qty for c, qty in chosen)
+            ranked = sorted(range(len(chosen)), key=lambda i: (
+                not chosen[i][0]["ran_out"], chosen[i][0]["price"]))
+            units = sum(qty for _, qty in chosen)
+            goal = max(29, target + 7)
+            for i in ranked:
+                c, qty = chosen[i]
+                if units >= goal:
+                    break
+                if qty < 6 and c["price"] <= remaining:
+                    chosen[i] = c, qty + 1
+                    remaining -= c["price"]
+                    units += 1
         picked = {int(c["product"]) for c, _ in chosen}
         available = {int(c["product"]): c for c in cands}
         for product in reversed(requirements.essential_products if target is None else ()):

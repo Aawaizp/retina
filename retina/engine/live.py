@@ -38,6 +38,7 @@ from . import business, traffic
 from . import shopping
 from .engine import Simulation
 from .reports import build_sales_log, build_stockout_log
+from retina.mind.hybrid_config import MAX_HYBRID_SHOPPERS_PER_DAY
 
 LIVE_DIR = ROOT / "data" / "live" / PROFILE["id"]
 STATE = LIVE_DIR / "state.pkl"
@@ -46,13 +47,13 @@ STATE = LIVE_DIR / "state.pkl"
 PERIODS = {"1w": 7, "2w": 14, "1m": 30, "3m": 91, "6m": 182, "1y": 365}
 
 
-def use_run_dir(mind):
+def use_run_dir(mind, hybrid=False, bulk=False):
     """fast runs keep data/live/<store>/; thinking runs get their own folder (<store>_mix, <store>_llm),
     and uploaded products too (<store>+<upload tag>), so different data never mixes in one file."""
     global LIVE_DIR, STATE
     name = config.RUN_ID
     root = Path(os.environ["RETINA_LIVE_ROOT"]) if os.environ.get("RETINA_LIVE_ROOT") else ROOT / "data" / "live"
-    LIVE_DIR = root / (name if mind == "fast" else f"{name}_{mind}")     # (RETINA_LIVE_ROOT: release builds, tests)
+    LIVE_DIR = root / (f"{name}_dataset" if bulk else f"{name}_hybrid" if hybrid else name if mind == "fast" else f"{name}_{mind}")
     STATE = LIVE_DIR / "state.pkl"
 
 
@@ -74,8 +75,9 @@ def open_store(scale, per_week, npc_limit=None, seed=None):
     if per_week:
         TRAFFIC["real_shoppers_per_week"] = per_week
     if npc_limit:
-        # Keep the regular-customer pool small too, then cap unusually busy days.
-        TRAFFIC["npc_scale"] = min(1.0, npc_limit / max(traffic.real_per_day(0), 1.0))
+        # An explicit sample scale remains the weight; the cap limits only the
+        # number simulated and does not create more independent transactions.
+        TRAFFIC["npc_scale"] = scale if scale else min(1.0, npc_limit / max(traffic.real_per_day(0), 1.0))
         TRAFFIC["npc_limit"] = npc_limit
     elif scale:
         TRAFFIC["npc_scale"] = scale
@@ -112,6 +114,89 @@ def save_store(sim):
     with open(tmp, "wb") as f:
         pickle.dump(sim, f, protocol=pickle.HIGHEST_PROTOCOL)
     tmp.replace(STATE)                           # never leave a half-written state behind
+
+
+# The store state is committed at the end of a day, while these files are
+# appended during that day. Keep their starting offsets so a stopped day can be
+# safely replayed from the last saved store state.
+DAY_OUTPUTS = (
+    "checkout_events.csv", "sales.csv", "visits.csv", "npc_actions.csv",
+    "receipts.csv", "trips.csv", "not_sold_here.csv", "stockouts.csv", "hourly.csv",
+    "inventory_moves.csv", "stock_daily.csv", "decisions.csv",
+)
+DAY_JOURNAL = ".day_journal.json"
+
+
+def _day_output_path(folder, name):
+    """Resolve only an explicitly permitted output directly inside this run."""
+    if name not in DAY_OUTPUTS:
+        raise ValueError("unexpected output in day journal")
+    root = Path(folder).resolve()
+    path = root / name
+    if path.is_symlink() or path.resolve().parent != root:
+        raise ValueError("day output must be a regular file inside the run folder")
+    if path.exists() and not path.is_file():
+        raise ValueError("day output is not a regular file")
+    return path
+
+
+def begin_day_journal(folder, day):
+    """Atomically remember the files' byte lengths before the day starts."""
+    root = Path(folder).resolve()
+    if type(day) is not int or day < 0:
+        raise ValueError("day must be a nonnegative integer")
+    journal = root / DAY_JOURNAL
+    temporary = root / (DAY_JOURNAL + ".tmp")
+    if journal.exists() or journal.is_symlink() or temporary.is_symlink():
+        raise RuntimeError("a day journal already exists; recover it before starting a day")
+    offsets = {}
+    for name in DAY_OUTPUTS:
+        path = _day_output_path(root, name)
+        offsets[name] = path.stat().st_size if path.exists() else None
+    payload = {"version": 1, "day": day, "offsets": offsets}
+    with temporary.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    temporary.replace(journal)
+
+
+def recover_day_journal(folder, saved_day):
+    """Undo an interrupted day or clear a journal for a day already saved."""
+    root = Path(folder).resolve()
+    journal = root / DAY_JOURNAL
+    if journal.is_symlink():
+        raise ValueError("day journal cannot be a symbolic link")
+    if not journal.exists():
+        return False
+    try:
+        payload = json.loads(journal.read_text(encoding="utf-8"))
+        day, offsets = payload["day"], payload["offsets"]
+        valid = (payload.get("version") == 1 and type(day) is int and day >= 0
+                 and type(saved_day) is int and saved_day >= 0 and isinstance(offsets, dict)
+                 and set(offsets) == set(DAY_OUTPUTS)
+                 and all(value is None or (type(value) is int and value >= 0) for value in offsets.values()))
+        if not valid or saved_day not in (day, day + 1):
+            raise ValueError("invalid day journal or saved store day")
+    except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise ValueError("cannot read day journal") from exc
+    if saved_day == day:
+        # Validate every file before changing any. A too-short or missing old
+        # file indicates external damage; never extend it or invent data.
+        paths = {name: _day_output_path(root, name) for name in DAY_OUTPUTS}
+        for name, path in paths.items():
+            offset = offsets[name]
+            if offset is not None and (not path.exists() or path.stat().st_size < offset):
+                raise ValueError(f"cannot restore {name}: file is missing or shorter than its checkpoint")
+        for name, path in paths.items():
+            offset = offsets[name]
+            if offset is None:
+                path.unlink(missing_ok=True)
+            else:
+                with path.open("r+b") as handle:
+                    handle.truncate(offset)
+    journal.unlink()
+    return saved_day == day
 
 
 def append(df, name):
@@ -151,8 +236,10 @@ def show_day(sim, day, hourly, watch, pace, trips=None):
               f"${r.revenue:>8,.2f}  queue {r.avg_wait_min:.1f} min")
         if watch:
             time.sleep(pace)
+    estimate = ("capped sample; no full-store estimate" if TRAFFIC.get("npc_limit") else
+                f"real-store equivalent ~${hourly['revenue'].sum() / scale:,.0f}")
     print(f"  day total: {total} trips | {int(hourly['items'].sum()):,} items | ${hourly['revenue'].sum():,.2f}"
-          f"  (real-store equivalent ~${hourly['revenue'].sum() / scale:,.0f})")
+          f"  ({estimate})")
     if trips is not None and "mission" in trips:
         kinds = trips["mission"].value_counts()
         print(f"  trips: {kinds.get('top_up', 0)} top-up | {kinds.get('routine', 0)} routine | "
@@ -193,13 +280,14 @@ class CheckoutCSV:
     def __init__(self, folder):
         folder.mkdir(parents=True, exist_ok=True)
         checkout_path = folder / "checkout_events.csv"
-        fresh = not checkout_path.exists()
+        fresh = not checkout_path.exists() or checkout_path.stat().st_size == 0
         self.checkout = open(checkout_path, "a", encoding="utf-8", newline="")
         self.checkout_writer = csv.writer(self.checkout)
         if fresh:
             self.checkout_writer.writerow(["date", "pay_minute", "trip_id", "customer_id", "shopper_id",
                                            "product_id", "product_name", "quantity", "unit_price", "line_total",
                                            "on_promo", "list_brain", "shelf_brain", "data_label"])
+            self.checkout.flush()
             self.provenance_columns = True
         else:
             with open(checkout_path, encoding="utf-8", newline="") as existing:
@@ -232,7 +320,7 @@ class LiveStream(CheckoutCSV):
 
     def __init__(self, folder, sim, clock_rate=None):
         folder.mkdir(parents=True, exist_ok=True)
-        for old in ("stream.ndjson", "layout.json", "watched.txt", "nowait"):
+        for old in ("stream.ndjson", "layout.json", "clock.json", "watched.txt", "nowait", "control.json"):
             (folder / old).unlink(missing_ok=True)
         run_folder = folder.parent if folder.name == "view" else folder
         super().__init__(run_folder)
@@ -258,7 +346,7 @@ class LiveStream(CheckoutCSV):
 
     @staticmethod
     def _open_csv(path, header):
-        fresh = not path.exists()
+        fresh = not path.exists() or path.stat().st_size == 0
         handle = open(path, "a", encoding="utf-8", newline="")
         writer = csv.writer(handle)
         if fresh:
@@ -364,13 +452,46 @@ class LiveStream(CheckoutCSV):
             pass
 
     def pace(self, day, minute):
+        """Wait for a scheduled store event, as in normal live playback."""
+        return self.pace_until(day, minute)
+
+    def skip_idle(self, day, minute):
+        """Advance an empty store directly to its next event at Fast speed."""
+        if self.day != day:
+            return False
+        try:
+            control = json.loads((self.folder / "control.json").read_text(encoding="utf-8"))
+            if control.get("paused", self.paused) or control.get("rate", self.rate) != 20:
+                return False
+        except (OSError, ValueError):
+            if self.paused or self.rate != 20:
+                return False
+        self.clock_minute = max(self.clock_minute, float(minute))
+        self.wall_last = time.monotonic()
+        self._clock(force=True)
+        return True
+
+    def pace_until(self, day, minute, wake_event=None):
+        """Wait for a store time or a worker completion; return the current store minute.
+
+        The caller owns and clears wake_event. A completion may wake the store
+        before its next scheduled event without advancing the clock to that event.
+        """
         if day != self.day or self.base is None:
             self.day, self.base = day, (time.monotonic(), minute)
             self.wall_started_at = time.time()
             self.clock_minute = float(minute)
             self.wall_last = time.monotonic()
+            try:
+                control = json.loads((self.folder / "control.json").read_text(encoding="utf-8"))
+                candidate = float(control.get("rate", self.rate))
+                if 0 < candidate <= 120:
+                    self.rate = candidate
+                self.paused = bool(control.get("paused", False))
+            except (OSError, ValueError, TypeError):
+                pass
             self._clock(force=True)
-            return
+            return self.clock_minute
         if self.wall_last is None:
             self.wall_last = self.base[0]
             self.rate = float(self.MINUTES_PER_SECOND)
@@ -392,11 +513,17 @@ class LiveStream(CheckoutCSV):
             if (self.folder / "nowait").exists():
                 self.clock_minute = target
                 self.paused = False
-            self._clock()
-            if self.clock_minute >= target:
-                return
+            woke = wake_event is not None and wake_event.is_set()
+            self._clock(force=woke)
+            if self.clock_minute >= target or woke:
+                return self.clock_minute
             remaining = (target - self.clock_minute) / self.rate if not self.paused else 0.1
-            time.sleep(max(0.0, min(0.1, remaining)))
+            delay = max(0.0, min(0.1, remaining))
+            if wake_event is None:
+                time.sleep(delay)
+            else:
+                wake_event.wait(delay)
+        return self.clock_minute
 
     def close(self):
         self.file.flush()
@@ -483,7 +610,20 @@ def main(argv=None):
     ap.add_argument("--report", action="store_true", help="thinking runs: print the panel-vs-crowd report and stop")
     ap.add_argument("--student", choices=("auto", "off", "only"), default="auto",
                     help="mix runs: auto = a trained student decides when sure; off; only = student, no LLM")
+    ap.add_argument("--hybrid", action="store_true",
+                    help="use a cloud LLM for short catalog-grounded lists and the student for live NPC behavior")
+    ap.add_argument("--hybrid-provider", choices=("groq", "gemini"), default="groq")
+    ap.add_argument("--hybrid-local-model", default="llama3.2:3b", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
+    if args.hybrid:
+        if args.mind != "student" or not (args.live or args.payments):
+            raise SystemExit("Hybrid runs require --mind student with --live or --payments.")
+        limit = MAX_HYBRID_SHOPPERS_PER_DAY if args.live else 100
+        if args.npc_limit is not None and not 1 <= args.npc_limit <= limit:
+            raise SystemExit(f"The LLM NPC version allows at most {limit} shoppers per day.")
+        args.npc_limit = args.npc_limit or (MAX_HYBRID_SHOPPERS_PER_DAY if args.live else 60)
+        if args.scale is None:
+            args.scale = 0.1
     if not 0 < args.clock_rate <= 120:
         raise SystemExit("--clock-rate must be between 0 and 120 store minutes per real second")
     if args.period:
@@ -498,7 +638,7 @@ def main(argv=None):
         config.LIVE_START_MINUTE = hour * 60 + minute
     else:
         config.LIVE_START_MINUTE = 0
-    use_run_dir(args.mind)
+    use_run_dir(args.mind, hybrid=args.hybrid, bulk=args.hybrid and args.payments)
 
     if args.reset and LIVE_DIR.exists():
         shutil.rmtree(LIVE_DIR)
@@ -509,11 +649,31 @@ def main(argv=None):
             print("Note: --scale / --per-week / --npc-limit / --seed only apply to a new store (use --reset). Ignored.")
         sim = load_store()
     else:
+        if (LIVE_DIR / DAY_JOURNAL).exists() or (LIVE_DIR / DAY_JOURNAL).is_symlink():
+            raise SystemExit("Cannot recover the interrupted day because its saved store state is missing.")
         sim = open_store(args.scale, args.per_week, args.npc_limit, args.seed)
         save_store(sim)
+    if recover_day_journal(LIVE_DIR, sim.day):
+        print(f"Recovered interrupted day {sim.day + 1}; partial output was removed before resuming.")
     if args.mind != "fast":
         from retina.mind import run as mind_run
-        sim.mind = mind_run.attach(sim, args.mind, LIVE_DIR, args.panel, args.provider, args.model, args.student)
+        if args.hybrid:
+            from retina.mind.mind import Mind
+            sim.mind = Mind(sim, args.mind, LIVE_DIR, args.panel, args.provider, args.model,
+                            student=args.student, hybrid=args.hybrid)
+            print(f"NPC brain: {args.hybrid_provider} plans a short product list for each shopper batch; "
+                  "the trained student handles live walking, shelf choices, substitutions, and checkout. "
+                  "No Ollama or per-shelf LLM calls are used.")
+        else:
+            sim.mind = mind_run.attach(sim, args.mind, LIVE_DIR, args.panel, args.provider, args.model, args.student)
+        if args.hybrid:
+            if not 1 <= int(sim.traffic_settings.get("npc_limit", 0)) <= limit:
+                raise SystemExit("Saved hybrid store has no safe NPC limit; start a new hybrid run.")
+            sim.mind.configure_hybrid(args.hybrid_provider)
+            sim.mind.bulk_cloud_sample = 2 if args.payments else 0
+            if args.payments and PROFILE["id"] == "retina_supercenter":
+                from retina.student.trip_size import TripSizePrior
+                sim.mind.trip_size = TripSizePrior()
     if args.status:
         status(sim)
         return
@@ -528,8 +688,12 @@ def main(argv=None):
         print(f"The price calendar ends after {sim.days} days. Use --reset, or raise simulation.days "
               f"in the store profile.")
         return
-    if args.mind != "fast" and not mind_run.check_estimate(sim, days, args.yes):
+    if args.mind != "fast" and not args.hybrid and not mind_run.check_estimate(sim, days, args.yes):
         return
+    if args.hybrid:
+        print("Store traffic sets arrival times. The LLM plans catalog-grounded shopping lists in small batches; "
+              f"the student handles every live store action. Current limit: "
+              f"{args.npc_limit} NPCs/day, weighted as 10 real visitors each.")
     if args.live or args.payments:
         if config.ENGINE != "realtime":
             raise SystemExit(f"--live/--payments need a real-time store ({PROFILE['name']} uses the classic engine).")
@@ -540,6 +704,9 @@ def main(argv=None):
     first = sim.day
     for k in range(days):
         day = sim.day
+        begin_day_journal(LIVE_DIR, day)
+        if args.hybrid:
+            sim.mind.begin_hybrid_day(day)
         if args.view:
             shopping.RECORDER.update(day=day, events=[])     # write down every step of today's shoppers
         stock_before = sim.inv.stock.copy()                # for the business inventory table
@@ -550,6 +717,8 @@ def main(argv=None):
             events = list(shopping.RECORDER["events"])
         finally:
             shopping.RECORDER.update(day=None, events=[])
+            if args.hybrid:
+                sim.mind.close_hybrid()
         misses = sim.daily_misses[-1]
         hourly = hourly_table(sim, day, sales, trips)
         show_day(sim, day, hourly, args.watch, args.pace, trips)
@@ -577,6 +746,7 @@ def main(argv=None):
         if args.mind != "fast":                           # memory first: a newer memory is rolled back
             mind_run.day_done(sim.mind, day, LIVE_DIR)    # on load, an older one could not catch up
         save_store(sim)                                   # after every day: safe to stop at any time
+        recover_day_journal(LIVE_DIR, sim.day)             # state is committed; discard the checkpoint
         if args.view:
             write_view(sim, day, events, first_time=(k == 0))
             if args.sync_view and not args.live:             # (live: the clock itself was paced)
@@ -593,7 +763,7 @@ def main(argv=None):
         generate_report(LIVE_DIR / "business", reference if reference.is_dir() else None)
     print(f"\nSaved {days} day(s) ({sim.book.dates[first]:%d %b} to {sim.book.dates[sim.day - 1]:%d %b %Y}) "
           f"in {time.time() - t:.0f}s -> {shown(LIVE_DIR)}. Run again to continue.")
-    if args.mind != "fast":
+    if args.mind != "fast" and not args.hybrid:
         mind_run.finish(sim.mind, LIVE_DIR)
 
 

@@ -5,6 +5,7 @@ export const REASON = {
   had_at_home: "still has some at home", too_expensive: "felt too expensive", aisle_removed: "no longer sold",
   other_store: "will buy it elsewhere", delay: "will buy it next trip", skip: "went without",
   out_of_stock: "shelf was empty", price_switch: "usual one got pricier", delisted_switch: "usual one no longer sold",
+  npc_not_needed: "not needed on this trip",
   over_budget: "this week's food money is spent", mind_choice: "the student chose it",
   left_early: "went to checkout before this aisle",
 };
@@ -76,7 +77,18 @@ export function describer(pname) {
   return function describe(e) {
     const who = `Shopper ${e.shopper}`;
     switch (e.event) {
+      case "MANIFEST_START": return `Preparing today's plans for ${e.shoppers} shopper${e.shoppers === 1 ? "" : "s"}`;
+      case "MANIFEST_READY": return `Today's lists are ready${e.fallbackShoppers ? ` · ${e.fallbackShoppers} used local fallback` : ""}; shoppers will arrive with store traffic`;
+      case "MANIFEST_FALLBACK": return `LLM planning was unavailable; ${e.shoppers} shoppers will use local fallback lists`;
+      case "MANIFEST_FAILED": return `Daily NPC planning stopped: ${e.reason || "the model did not return a usable plan"}`;
       case "SHOPPER_ENTER": return `${who} came in (${TRIP[e.mission] || "trip"})`;
+      case "MIND_WAIT": return e.phase === "trip_plan" ? `${who} is planning the shopping trip with the local model` : `${who} is considering the shelf with the local model`;
+      case "MIND_TRIP_PLAN": {
+        const name = e.shopperName || who;
+        const list = (e.shoppingList || []).map((item) => `${item.name || short(pname(item.product))}${item.quantity > 1 ? ` ×${item.quantity}` : ""}`);
+        return list.length ? `${name}'s ${e.brain === "llm_plan" ? "LLM shopping list" : "local fallback list"}: ${list.join(", ")}`
+          : `${name} has no catalog products available today`;
+      }
       case "MIND_DECISION": return e.action === "skip"
         ? `${who} skipped ${short(pname(e.wanted))}${e.why ? ` — ${e.why}` : ""}`
         : `${who} chose ${short(pname(e.product))}${e.why ? ` — ${e.why}` : ""}`;

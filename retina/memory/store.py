@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS purchases (npc INTEGER, day INTEGER, product INTEGER,
                                       qty INTEGER, price REAL, regular REAL, promo INTEGER, mind TEXT,
                                       why_type TEXT, why TEXT);
 CREATE TABLE IF NOT EXISTS stockouts (npc INTEGER, day INTEGER, product INTEGER, name TEXT, reaction TEXT);
+CREATE TABLE IF NOT EXISTS shopper_context (npc INTEGER, day INTEGER, provider TEXT, model TEXT,
+                                            context TEXT, PRIMARY KEY (npc, day));
 CREATE TABLE IF NOT EXISTS decisions (day INTEGER, hour INTEGER, npc INTEGER, item INTEGER, aisle TEXT,
                                       route TEXT, mind TEXT, trigger TEXT, engine_product INTEGER,
                                       product INTEGER, why_type TEXT, why TEXT, options TEXT, provider TEXT,
@@ -31,7 +33,7 @@ CREATE INDEX IF NOT EXISTS purchases_npc ON purchases (npc, product);
 CREATE INDEX IF NOT EXISTS trips_npc ON trips (npc, day);
 CREATE INDEX IF NOT EXISTS stockouts_npc ON stockouts (npc, product);
 """
-DAY_TABLES = ("trips", "purchases", "stockouts", "decisions")
+DAY_TABLES = ("trips", "purchases", "stockouts", "decisions", "shopper_context")
 DECISION_COLUMNS = ["day", "hour", "npc", "item", "aisle", "route", "mind", "trigger", "engine_product",
                     "product", "why_type", "why", "options", "provider", "model", "cached", "valid", "problem"]
 
@@ -62,6 +64,20 @@ class MemoryStore:
 
     def panel(self):
         return [r[0] for r in self.db.execute("SELECT npc FROM cards ORDER BY npc")]
+
+    def add_shopper_context(self, npc, day, context):
+        """Persist the exact generated guidance and its source with the trip day."""
+        provider, model = context.get("provider"), context.get("model")
+        if not isinstance(provider, str) or not provider or not isinstance(model, str) or not model:
+            raise ValueError("shopper context needs a provider and model")
+        payload = json.dumps(context, allow_nan=False)
+        self.db.execute("INSERT OR REPLACE INTO shopper_context VALUES (?, ?, ?, ?, ?)",
+                        (int(npc), int(day), provider, model, payload))
+
+    def shopper_context(self, npc, day):
+        row = self.db.execute("SELECT context FROM shopper_context WHERE npc = ? AND day = ?",
+                              (int(npc), int(day))).fetchone()
+        return json.loads(row[0]) if row else None
 
     # ------------------------------------------------------------------ log
     def add_trip(self, npc, day, hour, mission, items, spend, budget, top):

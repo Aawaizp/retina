@@ -164,14 +164,15 @@ def connect(provider):
     return p["url"], headers, p["model"]
 
 
-def send(method, url, headers, provider, patient=True, **kwargs):
+def send(method, url, headers, provider, patient=True, timeout=None, **kwargs):
     """One web request with friendly errors. Free tiers limit requests per minute (HTTP 429):
     then wait a little and try again (patient=False: give up at once, the chain moves on)."""
     for attempt in range(4):
         try:
-            r = requests.request(method, url, headers=headers, timeout=300 if provider == "ollama" else 120, **kwargs)
+            request_timeout = timeout or (300 if provider == "ollama" else 120)
+            r = requests.request(method, url, headers=headers, timeout=request_timeout, **kwargs)
         except (requests.ConnectionError, requests.Timeout) as error:
-            if provider != "ollama" and attempt < (2 if patient else 1):   # the line often drops: retry
+            if provider != "ollama" and attempt < (2 if patient else 0):   # patient=False gives up at once
                 wait = 5 * (attempt + 1)
                 print(f"  ({provider}: connection problem, {type(error).__name__} - trying again in {wait}s)")
                 time.sleep(wait)
@@ -217,7 +218,7 @@ def chat_auto(messages, temperature=0.2, reasoning=None):
                        "Set GROQ_API_KEY or GEMINI_API_KEY, or start Ollama.")
 
 
-def chat(messages, provider=None, model=None, temperature=0.2, reasoning=None, patient=True):
+def chat(messages, provider=None, model=None, temperature=0.2, reasoning=None, patient=True, timeout=None):
     """Send a conversation, get the reply text.
     messages = [{"role": "system", "content": "..."}, {"role": "user", "content": "..."}]
     reasoning = "low" asks "thinking" models (gpt-oss) to think less: fewer tokens, so free-tier
@@ -235,12 +236,12 @@ def chat(messages, provider=None, model=None, temperature=0.2, reasoning=None, p
     guess = estimate_tokens(body["messages"])
     PACER.wait(provider, guess)                               # stay under the per-minute limits
     try:
-        data = send("POST", url + "/chat/completions", headers, provider, patient, json=body)
+        data = send("POST", url + "/chat/completions", headers, provider, patient, timeout=timeout, json=body)
     except RuntimeError as error:
         if "reasoning_effort" not in body or "error 400" not in str(error):
             raise
         body.pop("reasoning_effort")                      # this provider does not accept it
-        data = send("POST", url + "/chat/completions", headers, provider, patient, json=body)
+        data = send("POST", url + "/chat/completions", headers, provider, patient, timeout=timeout, json=body)
     PACER.spent(provider, (data.get("usage") or {}).get("total_tokens") or guess)
     LAST_USED.update(provider=provider, model=model)
     message = data["choices"][0]["message"]

@@ -104,3 +104,13 @@ body { margin: 0; }
 .live-stage-hint { position: absolute; z-index: 3; bottom: 1.2rem; left: clamp(1rem, 2.4vw, 2.5rem); max-width: min(90vw, 49rem); border: 1px solid rgba(255,255,255,.18); border-radius: .75rem; padding: .6rem .85rem; background: rgba(5,29,32,.78); color: #d8eee4; font-size: .72rem; line-height: 1.35; pointer-events: none; }
 @media (max-width: 1100px) { .live-stage-top { flex-wrap: wrap; gap: .7rem 1rem; } .live-stage-top > :last-child { width: 100%; justify-content: flex-start; } .live-stage-left, .live-stage-ledger { top: 9.2rem; } }
 @media (max-width: 700px) { .live-stage-top { align-items: flex-start; gap: .55rem; min-height: auto; padding: .7rem 1rem; } .live-stage-clock { margin-left: auto; } .live-stage-clock .store-clock { min-width: auto; padding: .25rem .5rem .25rem .25rem; gap: .45rem; } .live-stage-clock .store-clock-dial { width: 2.35rem; height: 2.35rem; } .live-stage-clock .store-clock-readout { min-width: 4.3rem; } .live-stage-clock .store-clock-readout small { font-size: .45rem; } .live-stage-clock .store-clock-readout strong { font-size: 1.15rem; } .live-stage-control, .live-stage-download { min-height: 2rem; padding: .4rem .55rem; font-size: .7rem; } .live-stage-left { top: 8.6rem; left: .7rem; } .live-stage-badge { font-size: .58rem; } .live-stage-statrow span { padding: .45rem .55rem; font-size: .62rem; } .live-stage-statrow b { font-size: .9rem; } .live-stage-ledger { top: 8.6rem; right: .7rem; width: min(17rem, 42vw); } .live-stage-ledger > div:last-child { max-height: 28vh; } .live-stage-hint { right: .7rem; bottom: .7rem; left: .7rem; max-width: none; font-size: .65rem; } }
+
+@media (max-width: 700px) {
+  .live-stage-left { max-width: min(15rem, 48vw); }
+  .live-stage-left:has(.live-stage-follow section) {
+    top: auto;
+    bottom: 3.4rem;
+    max-width: min(26rem, calc(100vw - 1.4rem));
+  }
+  .live-stage-ledger.has-followed-shopper { display: none; }
+}

@@ -29,6 +29,7 @@ process - one run at a time. Endpoints:
 Every file it serves is SIMULATED data made on this PC.
 """
 
+import csv
 import io
 import json
 import os
@@ -39,18 +40,20 @@ import sys
 import tempfile
 import threading
 import zipfile
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Literal, Optional
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from retina import __version__
 from retina.app.custom_stores import StoreSetup, create_store, custom_ids, profile_path
+from retina.mind.hybrid_config import MAX_HYBRID_SHOPPERS_PER_DAY
 
 ROOT = Path(__file__).resolve().parents[2]
 STORES = {"retina": "retina_supercenter", "supermarket": "generic_supermarket", "supercenter": "supercenter",
@@ -83,6 +86,8 @@ class RunRequest(BaseModel):
     scale: Optional[float] = Field(default=None, gt=0, le=1)
     clock_rate: Literal[1, 5, 20] = 5
     seed: Optional[int] = Field(default=None, ge=0, le=2**32 - 1)
+    hybrid: bool = False
+    hybrid_provider: Literal["groq", "gemini"] = "groq"
 
 
 def store_profile(name):
@@ -104,10 +109,23 @@ class Runner:
     def busy(self):
         return self.process is not None and self.process.poll() is None
 
+    def stop(self):
+        with self.lock:
+            if not self.busy():
+                raise HTTPException(409, "No run is active.")
+            self.process.terminate()
+            return {"stopping": True}
+
     def start(self, req: RunRequest):
         with self.lock:
             if self.busy():
                 raise HTTPException(409, "A run is already going - wait for it (GET /runs/current).")
+            if req.hybrid:
+                if req.mind != "student" or (req.wait_for_view and not req.view):
+                    raise HTTPException(422, "Hybrid runs require student mode and a view when watching live.")
+                if req.wait_for_view and req.npc_limit is not None and req.npc_limit > MAX_HYBRID_SHOPPERS_PER_DAY:
+                    raise HTTPException(422, f"The LLM NPC release allows at most {MAX_HYBRID_SHOPPERS_PER_DAY} shoppers per day.")
+                req = req.model_copy(update={"npc_limit": req.npc_limit or (MAX_HYBRID_SHOPPERS_PER_DAY if req.wait_for_view else 60)})
             store_id, profile = store_profile(req.store)
             if req.start_time:
                 hour, minute = map(int, req.start_time.split(":"))
@@ -121,6 +139,8 @@ class Runner:
             how_much = ["--period", req.period] if req.period else ["--days", str(req.days)]
             args = [sys.executable, "-u", "-m", "retina", "--store", store_id, *how_much, "--mind", req.mind,
                     "--student", req.student, "--yes"]
+            if req.hybrid:
+                args.extend(("--hybrid", "--hybrid-provider", req.hybrid_provider))
             if req.reset:
                 args.append("--reset")
             if req.start_time:
@@ -140,17 +160,24 @@ class Runner:
                 args.append("--sync-view")
             self.lines.clear()
             if req.reset:                    # a new run: the page must never play days left from an older one
-                name = store_id + ("" if req.mind == "fast" else f"_{req.mind}")
+                name = store_id + ("_hybrid" if req.hybrid and req.wait_for_view else "_dataset" if req.hybrid else "" if req.mind == "fast" else f"_{req.mind}")
                 root = live_root().resolve()
                 run_folder = (root / name).resolve()
                 view_folder = (run_folder / "view").resolve()
                 if run_folder.parent != root or view_folder.parent != run_folder:
                     raise HTTPException(422, "Run folder is outside the configured live-data directory.")
-                shutil.rmtree(view_folder, ignore_errors=True)
+                if req.hybrid and run_folder.is_dir():
+                    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+                    run_folder.rename(root / f"{name}_{stamp}")
+                else:
+                    shutil.rmtree(view_folder, ignore_errors=True)
             self.request = req.model_dump()
             self.store_id = store_id
             self.store_title = profile["name"]
             self.realtime = realtime
+            name = store_id + ("_hybrid" if req.hybrid and req.wait_for_view else "_dataset" if req.hybrid
+                               else "" if req.mind == "fast" else f"_{req.mind}")
+            self.target_days = (0 if req.reset else days_done(live_root() / name)) + PERIODS.get(req.period, req.days)
             self.seed = seed
             self.started = datetime.now(timezone.utc).isoformat(timespec="microseconds")
             self.process = subprocess.Popen(args, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -168,15 +195,16 @@ class Runner:
             return {"running": False, "request": None, "exit_code": None, "output": []}
         req = self.request
         store_id = getattr(self, "store_id", STORES.get(req["store"], req["store"]))
-        name = store_id + ("" if req["mind"] == "fast" else f"_{req['mind']}")
+        name = store_id + ("_hybrid" if req.get("hybrid") and req.get("wait_for_view") else "_dataset" if req.get("hybrid") else "" if req["mind"] == "fast" else f"_{req['mind']}")
         folder = live_root() / name
+        completed = days_done(folder) if folder.exists() else 0
         return {"running": self.busy(), "request": req, "exit_code": self.process.poll(),
                 "started": getattr(self, "started", None),
                 "store_title": getattr(self, "store_title", req["store"]),
                 "seed": getattr(self, "seed", None),
                 "realtime": getattr(self, "realtime", req["mind"] in ("fast", "student")),
-                "run": name, "days_wanted": PERIODS.get(req["period"], req["days"]),
-                "days_done": days_done(folder) if folder.exists() else 0, "output": list(self.lines)}
+                "run": name, "days_wanted": getattr(self, "target_days", req["days"]),
+                "days_done": completed, "output": list(self.lines)}
 
 
 app = FastAPI(title="RETINA local app", version=__version__,
@@ -208,7 +236,33 @@ def health():
 
     return {"status": "ok", "version": __version__,
             "student_models": {"list": ListStudent.available(), "shelf": Student.available(),
-                               "checkout": TripEndStudent.available()}}
+                               "checkout": TripEndStudent.available()},
+            "hybrid_limits": {"max_shoppers_per_day": MAX_HYBRID_SHOPPERS_PER_DAY}}
+
+
+@app.get("/health/ollama")
+def ollama_health():
+    """Check the configured loopback Ollama service without exposing credentials."""
+    import requests
+    from retina.mind.local_brain import LocalBrain
+
+    try:
+        # LocalBrain rejects non-loopback addresses; redirects and proxy settings
+        # are disabled so this status check cannot contact a remote host.
+        base = LocalBrain().url
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.get(base + "/api/tags", timeout=(0.5, 1.5), allow_redirects=False)
+            if response.status_code != 200:
+                return {"available": False, "models": [], "reason": "Ollama did not answer successfully"}
+            data = response.json()
+        if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+            return {"available": False, "models": [], "reason": "Ollama returned an invalid model list"}
+        models = sorted({m["name"] for m in data["models"] if isinstance(m, dict)
+                         and isinstance(m.get("name"), str) and 0 < len(m["name"]) <= 200})
+        return {"available": True, "models": models, "reason": None}
+    except (ValueError, requests.RequestException):
+        return {"available": False, "models": [], "reason": "Ollama is unavailable or misconfigured"}
 
 
 @app.get("/stores")
@@ -269,6 +323,11 @@ def current():
     return runner.state()
 
 
+@app.post("/runs/current/stop")
+def stop_current():
+    return runner.stop()
+
+
 class ClockControl(BaseModel):
     rate: Literal[1, 5, 20]
     paused: bool
@@ -326,6 +385,8 @@ def watched(w: Watched):
 @app.post("/runs/current/nowait")
 def nowait():
     """Stop waiting for the 3D page: make the remaining days at full speed."""
+    if (runner.request or {}).get("hybrid") and runner.busy():
+        raise HTTPException(422, "LLM NPC runs need the live clock so shoppers can be watched in the store.")
     (current_view() / "nowait").touch()
     return {"waiting": False}
 
@@ -495,13 +556,42 @@ def download_zip(name: str):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         z.writestr(f"{name}/README.txt", README.format(name=name, days=days_done(folder)))
+        baskets = folder / "business" / "baskets.csv"
+        if baskets.is_file():
+            sources = Counter()
+            lines = units = 0
+            sales = Decimal(0)
+            with baskets.open(encoding="utf-8-sig", newline="") as handle:
+                for row in csv.DictReader(handle):
+                    sources[row.get("list_planned_by") or "Unknown"] += 1
+                    lines += int(row.get("lines") or 0)
+                    units += int(row.get("units") or 0)
+                    sales += Decimal(row.get("net_sales") or "0")
+            integrity = "Unavailable"
+            try:
+                validation = json.loads((folder / "business" / "VALIDATION.json").read_text(encoding="utf-8"))
+                integrity = validation["integrity"]["status"]
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            summary = [
+                "RETINA Dataset Summary", "",
+                f"Simulated days: {days_done(folder)}",
+                f"Paid baskets: {sum(sources.values()):,}",
+                f"Sales lines: {lines:,}",
+                f"Units sold: {units:,}",
+                f"Sample net sales: ${sales:,.2f} USD",
+                f"Dataset integrity: {integrity}", "",
+                "Shopping list source:",
+                *(f"  {source}: {count:,}" for source, count in sources.most_common()),
+                "", "These records describe simulated purchases.",
+            ]
+            z.writestr(f"{name}/RUN_SUMMARY.txt", "\n".join(summary) + "\n")
         for f in biz:
             z.write(f, f"{name}/{f.name}")
         for f in files:
             z.write(f, f"{name}/extra/{f.name}" if biz else f"{name}/{f.name}")
-    buffer.seek(0)
-    return StreamingResponse(buffer, media_type="application/zip",
-                             headers={"Content-Disposition": f'attachment; filename="retina_{name}.zip"'})
+    return Response(buffer.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="retina_{name}.zip"'})
 
 
 @app.get("/datasets")

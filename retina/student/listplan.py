@@ -66,18 +66,22 @@ def clean(text, n=48):
     return re.sub(r"\s+", " ", str(text)).strip()[:n].rstrip(" ,.")
 
 
-def candidates(sim, s, day, prices, regular, promo, rng):
+def candidates(sim, s, day, prices, regular, promo, rng, target_lines=None):
     """~30 real products this NPC could put on today's list (see the module notes)."""
     sh, store, inv = sim.shoppers, sim.store, sim.inv
     p = store.products
     counts, home, pantry = sh.counts[s] or {}, sh.home[s] or {}, sh.pantry[s] or {}
     group = sim.tables[int(sh.sensitivity_group[s])]
     out = {}
+    limits = dict(PER_SOURCE)
+    if target_lines is not None and target_lines >= 20:
+        limits["usual"] = target_lines
+        limits["new idea"] = target_lines
 
     def add(product, source):
         product = int(product)
         if product in out or not inv.sellable[product] or sum(1 for c in out.values() if c["source"] == source) \
-                >= PER_SOURCE[source]:
+                >= limits[source]:
             return
         times = int(counts.get(product, 0))
         left = max(home.get(product, -1), pantry.get(product, -1))
@@ -100,8 +104,8 @@ def candidates(sim, s, day, prices, regular, promo, rng):
         pair = store.partners.get(x)
         if pair is not None:
             add(pair[0][int(np.argmax(np.diff(np.r_[0, pair[1]])))], "goes with")
-    for _ in range(40):                                        # new ideas: department -> aisle -> product
-        if sum(1 for c in out.values() if c["source"] == "new idea") >= PER_SOURCE["new idea"]:
+    for _ in range(max(40, 4 * limits["new idea"])):             # department -> aisle -> product
+        if sum(1 for c in out.values() if c["source"] == "new idea") >= limits["new idea"]:
             break
         d = store.departments[store.dept_names[int(np.searchsorted(store.dept_cum, rng.random() * store.dept_cum[-1]))]]
         aisle = d.aisle_names[min(int(np.searchsorted(d.aisle_cum, rng.random() * d.aisle_cum[-1])), len(d.aisle_names) - 1)]
@@ -112,7 +116,7 @@ def candidates(sim, s, day, prices, regular, promo, rng):
     deals = [i for a in used if a in store.aisles for i in store.aisles[a].product_idx if promo[i]]
     for i in rng.permutation(deals)[:PER_SOURCE["deal"] * 3] if deals else []:
         add(i, "deal")
-    cands = list(out.values())[:MAX_CANDIDATES]
+    cands = list(out.values())[:max(MAX_CANDIDATES, (target_lines or 0) + 8)]
     return [cands[i] for i in rng.permutation(len(cands))]
 
 

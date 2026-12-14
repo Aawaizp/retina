@@ -136,7 +136,9 @@ def day_done(mind, day, run_dir):
     if not rows:
         return
     df = pd.DataFrame(rows)
-    df["options"] = df["options"].map(json.dumps)
+    for column in ("options", "planned_actions"):
+        if column in df.columns:
+            df[column] = df[column].map(lambda value: json.dumps(value) if isinstance(value, (list, dict)) else value)
     df["data_label"] = "SIMULATED"
     path = run_dir / "decisions.csv"
     to_csv(df, path, mode="a", header=not path.exists(), index=False)

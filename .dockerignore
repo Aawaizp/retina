@@ -6,12 +6,15 @@
 **/__pycache__
 _backup*
 dist
+web/dist
+web/node_modules
 tests
 RETINA_CONTEXT.md
 CLAUDE.md
 retina_products
 data/raw
 data/live
+data/live-*/
 data/export
 data/simulated
 data/experiments
